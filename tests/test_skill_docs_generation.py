@@ -82,6 +82,8 @@ class SkillDocsGenerationTest(unittest.TestCase):
             "renderer repo root",
             "24時間アクセスが無い場合",
             "--owner-pid",
+            "bind_not_permitted",
+            "`0.0.0.0`、独自server、静的HTMLへの切替は行わない",
             "`build-model` は最終HTMLモデルを作るplannerではない",
         ):
             self.assertIn(needle, visual)
@@ -102,6 +104,8 @@ class SkillDocsGenerationTest(unittest.TestCase):
             "renderer repo root",
             "24時間アクセスが無い場合",
             "--owner-pid",
+            "bind_not_permitted",
+            "`0.0.0.0`、独自server、静的HTMLへの切替は行わない",
             "source-capture draft",
         ):
             self.assertIn(needle, reviewable)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import re
 import sys
@@ -211,17 +212,25 @@ def serve(
     bind = _validate_bind(bind)
     root = root.resolve()
     if not root.is_dir():
-        raise PreviewConfigurationError(f"preview root does not exist: {root}")
+        raise PreviewConfigurationError("preview root does not exist")
     handler_class = ReviewPreviewHandler
     event_bus = EventBus()
     handler = partial(handler_class, root=root, event_bus=event_bus)
-    with ThreadingHTTPServer((bind, port), handler) as server:
+    try:
+        server = ThreadingHTTPServer((bind, port), handler)
+    except OSError as exc:
+        error_code = (
+            "bind_not_permitted"
+            if isinstance(exc, PermissionError)
+            or exc.errno in {errno.EACCES, errno.EPERM}
+            else "bind_failed"
+        )
+        _write_startup_signal({"ready": False, "error_code": error_code})
+        raise
+    with server:
         server.event_bus = event_bus
         actual_port = server.server_address[1]
-        sys.stdout.buffer.write(
-            json.dumps({"ready": True, "port": actual_port}).encode() + b"\n"
-        )
-        sys.stdout.buffer.flush()
+        _write_startup_signal({"ready": True, "port": actual_port})
         if idle_timeout > 0:
             handler_class.touch_activity()
             _start_idle_watchdog(server, handler_class, idle_timeout)
@@ -235,6 +244,12 @@ def serve(
             )
         _start_comments_file_watcher(root, event_bus)
         server.serve_forever()
+
+
+def _write_startup_signal(payload: dict[str, object]) -> None:
+    """親プロセスへ秘密情報を含まない起動状態だけを通知する。"""
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
 
 
 def _content_length(handler: SimpleHTTPRequestHandler) -> int:

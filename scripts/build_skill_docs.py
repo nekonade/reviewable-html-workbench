@@ -114,7 +114,10 @@ TARGETS = (
                 "  python3 -m scripts.html_review_workbench.cli preview \\\n"
                 "    --root <output-dir> \\\n"
                 "    --mode auto\n"
-                "```"
+                "```\n\n"
+                "`preview` が `error_code: bind_not_permitted` を返した場合は、実行環境が待受socketを禁止している。"
+                "同じ `preview --mode auto` コマンドだけを、承認済みのsandbox外実行として再試行する。"
+                "`0.0.0.0`、独自server、静的HTMLへの切替は行わない。"
             ),
         },
     ),
@@ -153,6 +156,8 @@ TARGETS = (
                 "Codex sandbox内で `tailscale ip -4` が設定ファイル読み取りに失敗する場合は、"
                 "`visual-html-renderer` と同じく `python3 -m scripts.html_review_workbench.preview_host_resolve` "
                 "で取得したIPv4を `HTML_REVIEW_WORKBENCH_TAILSCALE_IP` に渡してから `preview --mode auto` を起動する。"
+                "`error_code: bind_not_permitted` の場合は同じコマンドだけを承認済みのsandbox外実行として再試行し、"
+                "`0.0.0.0`、独自server、静的HTMLへの切替は行わない。"
             ),
         },
     ),

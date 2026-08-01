@@ -483,6 +483,8 @@ HTML_REVIEW_WORKBENCH_TAILSCALE_IP=<tailscale-ip> \
     --root <output-dir> \
     --mode auto
 ```
+
+`preview` が `error_code: bind_not_permitted` を返した場合は、実行環境が待受socketを禁止している。同じ `preview --mode auto` コマンドだけを、承認済みのsandbox外実行として再試行する。`0.0.0.0`、独自server、静的HTMLへの切替は行わない。
 <!-- END SHARED: tailscale-sandbox-fallback -->
 
 長寿命の所有プロセスが明確に分かる場合だけ `--owner-pid <pid>` を使ってよい。一回限りの shell の `$$` や `$PPID` は短命プロセスを指すため使わない。

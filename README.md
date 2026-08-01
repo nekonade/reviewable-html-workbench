@@ -1,10 +1,15 @@
 # Reviewable HTML Workbench
 
-[![Test](https://github.com/u-ichi/reviewable-html-workbench/actions/workflows/test.yml/badge.svg)](https://github.com/u-ichi/reviewable-html-workbench/actions/workflows/test.yml)
+[![Test](https://github.com/nekonade/reviewable-html-workbench/actions/workflows/test.yml/badge.svg)](https://github.com/nekonade/reviewable-html-workbench/actions/workflows/test.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
 A Claude Code / Codex CLI plugin that lets you review agent-generated HTML documents with inline comments — and have the agent read those comments, reply, and improve the document in the next iteration.
+
+This repository is the `nekonade` fork of
+[`u-ichi/reviewable-html-workbench`](https://github.com/u-ichi/reviewable-html-workbench).
+Its marketplace, plugin, and skill namespace use the independent
+`reviewable-html-workbench-nekonade` identifier so it can coexist with the upstream plugin.
 
 ![Overview](docs/images/overview.png)
 
@@ -45,14 +50,14 @@ The plugin includes three skills. `visual-html-renderer` creates reviewable visu
 Add the GitHub repository as a plugin marketplace and install:
 
 ```bash
-claude plugin marketplace add u-ichi/reviewable-html-workbench
-claude plugin install reviewable-html-workbench
+claude plugin marketplace add nekonade/reviewable-html-workbench
+claude plugin install reviewable-html-workbench-nekonade
 ```
 
 Alternatively, clone the repository and install locally:
 
 ```bash
-git clone https://github.com/u-ichi/reviewable-html-workbench.git
+git clone https://github.com/nekonade/reviewable-html-workbench.git
 cd reviewable-html-workbench
 claude plugins install .
 ```
@@ -85,11 +90,11 @@ control — prefer `settings.json` when you want the choice recorded in your dot
 ### Codex CLI
 
 Add the GitHub repository as a plugin marketplace, then add the plugin. This
-repository's marketplace name is `reviewable-html-workbench-local`:
+repository's marketplace name is `reviewable-html-workbench-nekonade`:
 
 ```bash
-codex plugin marketplace add u-ichi/reviewable-html-workbench
-codex plugin add reviewable-html-workbench@reviewable-html-workbench-local
+codex plugin marketplace add nekonade/reviewable-html-workbench
+codex plugin add reviewable-html-workbench-nekonade@reviewable-html-workbench-nekonade
 ```
 
 To verify the configured marketplace name, check the left column:
@@ -101,9 +106,9 @@ codex plugin marketplace list
 Or clone and register locally:
 
 ```bash
-git clone https://github.com/u-ichi/reviewable-html-workbench.git
+git clone https://github.com/nekonade/reviewable-html-workbench.git
 codex plugin marketplace add ./reviewable-html-workbench
-codex plugin add reviewable-html-workbench@reviewable-html-workbench-local
+codex plugin add reviewable-html-workbench-nekonade@reviewable-html-workbench-nekonade
 ```
 
 Codex installs plugins as a whole plugin. It does not currently install only one language variant of this plugin. This plugin keeps one shared runtime and includes both English and Japanese skill instructions.
@@ -352,12 +357,12 @@ proposed_planをプレビューして
 
 ```bash
 # Claude Code（GitHub から直接）
-claude plugin marketplace add u-ichi/reviewable-html-workbench
-claude plugin install reviewable-html-workbench
+claude plugin marketplace add nekonade/reviewable-html-workbench
+claude plugin install reviewable-html-workbench-nekonade
 
 # Codex CLI（GitHub から直接）
-codex plugin marketplace add u-ichi/reviewable-html-workbench
-codex plugin add reviewable-html-workbench@reviewable-html-workbench-local
+codex plugin marketplace add nekonade/reviewable-html-workbench
+codex plugin add reviewable-html-workbench-nekonade@reviewable-html-workbench-nekonade
 ```
 
 Codex CLI で marketplace 名を確認したい場合は `codex plugin marketplace list` の左列を見ます。

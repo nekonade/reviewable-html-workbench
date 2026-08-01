@@ -35,6 +35,10 @@ DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
 class PreviewConfigurationError(ValueError):
     """Raised when a preview server would use an unsafe or invalid configuration."""
 
+    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
 
 @dataclass(frozen=True)
 class PreviewSession:
@@ -116,8 +120,49 @@ def _wait_for_ready_signal(
             raise PreviewConfigurationError(
                 "preview server exited before becoming ready"
             )
-        signal = json.loads(line)
-        return int(signal["port"])
+        try:
+            signal = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+            raise PreviewConfigurationError(
+                "preview server returned an invalid readiness signal"
+            ) from None
+        if not isinstance(signal, dict):
+            raise PreviewConfigurationError(
+                "preview server returned an invalid readiness signal"
+            )
+        keys = set(signal)
+        if keys == {"ready", "error_code"} and signal.get("ready") is False:
+            error_code = signal.get("error_code")
+            messages = {
+                "bind_not_permitted": (
+                    "preview server failed before becoming ready: bind_not_permitted"
+                ),
+                "bind_failed": "preview server failed before becoming ready: bind_failed",
+            }
+            if isinstance(error_code, str) and error_code in messages:
+                raise PreviewConfigurationError(
+                    messages[error_code],
+                    error_code=error_code,
+                )
+            raise PreviewConfigurationError(
+                "preview server returned an invalid readiness signal"
+            )
+        is_legacy_success = keys == {"port"}
+        is_current_success = keys == {"ready", "port"} and signal.get("ready") is True
+        if not is_legacy_success and not is_current_success:
+            raise PreviewConfigurationError(
+                "preview server returned an invalid readiness signal"
+            )
+        port = signal["port"]
+        if (
+            isinstance(port, bool)
+            or not isinstance(port, int)
+            or not 1 <= port <= 65535
+        ):
+            raise PreviewConfigurationError(
+                "preview server returned an invalid readiness signal"
+            )
+        return port
     finally:
         # Only close stdout once the reader thread has finished. Closing a
         # BufferedReader while another thread is blocked inside readline()
@@ -143,7 +188,7 @@ def start_preview(
     """
     root = root.resolve()
     if not root.is_dir():
-        raise PreviewConfigurationError(f"preview root does not exist: {root}")
+        raise PreviewConfigurationError("preview root does not exist")
 
     bind, resolved_mode = resolve_bind(mode)
     session_id = uuid.uuid4().hex
@@ -258,7 +303,7 @@ def _validate_bind(bind: str) -> str:
     try:
         socket.inet_aton(bind)
     except OSError as exc:
-        raise PreviewConfigurationError(f"invalid IPv4 bind address: {bind}") from exc
+        raise PreviewConfigurationError("invalid IPv4 bind address") from exc
     return bind
 
 

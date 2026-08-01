@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import errno
+import io
 import json
 import os
 import subprocess
@@ -9,6 +11,7 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +26,11 @@ from scripts.html_review_workbench.preview_host_resolve import (
     ENV_TAILSCALE_IP,
     detect_tailscale_ipv4,
 )
+
+
+class _FakeReadyProcess:
+    def __init__(self, line: bytes) -> None:
+        self.stdout = io.BytesIO(line)
 
 
 class PreviewServerTest(unittest.TestCase):
@@ -155,6 +163,126 @@ class PreviewServerTest(unittest.TestCase):
 
         port = _wait_for_ready_signal(_FakeProcess(reader), timeout=5.0)
         self.assertEqual(port, 51234)
+
+    def test_wait_for_ready_signal_accepts_exact_current_success_schema(self) -> None:
+        from scripts.html_review_workbench.preview_server import _wait_for_ready_signal
+
+        port = _wait_for_ready_signal(
+            _FakeReadyProcess(b'{"ready": true, "port": 51234}\n')
+        )
+
+        self.assertEqual(port, 51234)
+
+    def test_wait_for_ready_signal_maps_bind_denial_to_stable_error(self) -> None:
+        from scripts.html_review_workbench.preview_server import _wait_for_ready_signal
+
+        process = _FakeReadyProcess(
+            b'{"ready": false, "error_code": "bind_not_permitted"}\n'
+        )
+        with self.assertRaises(PreviewConfigurationError) as raised:
+            _wait_for_ready_signal(process)
+
+        self.assertEqual(raised.exception.error_code, "bind_not_permitted")
+        self.assertEqual(
+            str(raised.exception),
+            "preview server failed before becoming ready: bind_not_permitted",
+        )
+
+    def test_wait_for_ready_signal_does_not_reflect_unknown_child_details(self) -> None:
+        from scripts.html_review_workbench.preview_server import _wait_for_ready_signal
+
+        process = _FakeReadyProcess(
+            b'{"ready": false, "error_code": "/Users/private/secret"}\n'
+        )
+        with self.assertRaises(PreviewConfigurationError) as raised:
+            _wait_for_ready_signal(process)
+
+        self.assertIsNone(raised.exception.error_code)
+        self.assertEqual(
+            str(raised.exception),
+            "preview server returned an invalid readiness signal",
+        )
+
+    def test_wait_for_ready_signal_maps_bind_failed_to_stable_error(self) -> None:
+        from scripts.html_review_workbench.preview_server import _wait_for_ready_signal
+
+        with self.assertRaises(PreviewConfigurationError) as raised:
+            _wait_for_ready_signal(
+                _FakeReadyProcess(b'{"ready": false, "error_code": "bind_failed"}\n')
+            )
+
+        self.assertEqual(raised.exception.error_code, "bind_failed")
+        self.assertEqual(
+            str(raised.exception),
+            "preview server failed before becoming ready: bind_failed",
+        )
+
+    def test_wait_for_ready_signal_rejects_malformed_success_payload(self) -> None:
+        from scripts.html_review_workbench.preview_server import _wait_for_ready_signal
+
+        for line in (
+            b'[]\n',
+            b'{"ready": true}\n',
+            b'{"ready": true, "port": true}\n',
+            b'{"port": 51234, "extra": true}\n',
+            b'{"ready": true, "port": 51234, "extra": true}\n',
+            b'{"ready": false, "error_code": "bind_failed", "extra": true}\n',
+            b'{"ready": false, "error_code": "unknown"}\n',
+            b'{"ready": false, "error_code": 1}\n',
+            b'{"ready": false, "port": 51234}\n',
+            b'{"ready": "false", "port": 51234}\n',
+            b'{"ready": 0, "port": 51234}\n',
+            b'{"ready": null, "port": 51234}\n',
+        ):
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(
+                    PreviewConfigurationError,
+                    "invalid readiness signal",
+                ):
+                    _wait_for_ready_signal(_FakeReadyProcess(line))
+
+    def test_runtime_reports_permission_denied_without_raw_exception(self) -> None:
+        from scripts.html_review_workbench.preview_runtime import serve
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout = io.StringIO()
+            bind_error = PermissionError(
+                errno.EPERM,
+                "Operation not permitted",
+                "/Users/private/secret",
+            )
+            with patch(
+                "scripts.html_review_workbench.preview_runtime.ThreadingHTTPServer",
+                side_effect=bind_error,
+            ):
+                with redirect_stdout(stdout):
+                    with self.assertRaises(PermissionError):
+                        serve(Path(tmp), "127.0.0.1", 0)
+
+        self.assertEqual(
+            json.loads(stdout.getvalue()),
+            {"ready": False, "error_code": "bind_not_permitted"},
+        )
+        self.assertNotIn("private", stdout.getvalue())
+        self.assertNotIn("Operation not permitted", stdout.getvalue())
+
+    def test_runtime_classifies_other_bind_errors_without_details(self) -> None:
+        from scripts.html_review_workbench.preview_runtime import serve
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout = io.StringIO()
+            with patch(
+                "scripts.html_review_workbench.preview_runtime.ThreadingHTTPServer",
+                side_effect=OSError(errno.EADDRINUSE, "Address already in use"),
+            ):
+                with redirect_stdout(stdout):
+                    with self.assertRaises(OSError):
+                        serve(Path(tmp), "127.0.0.1", 51234)
+
+        self.assertEqual(
+            json.loads(stdout.getvalue()),
+            {"ready": False, "error_code": "bind_failed"},
+        )
 
     def test_wait_for_ready_signal_times_out_without_blocking(self) -> None:
         # A hung child must raise instead of blocking the parent forever.

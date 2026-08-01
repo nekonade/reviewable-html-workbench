@@ -2,9 +2,9 @@
 
 ## 管理方針
 
-`reviewable-html-workbench` は Codex plugin repo を管理元にする。base repo の `home/skills` / `home/generated/codex-skills` には同名 skill を置かず、必要になった場合だけ薄い adapter skill を追加する。
+`reviewable-html-workbench-nekonade` は Codex plugin repo を管理元にする。base repo の `home/skills` / `home/generated/codex-skills` には同名 skill を置かず、必要になった場合だけ薄い adapter skill を追加する。
 
-この repo は plugin root と marketplace root を兼ねる。Codex marketplace loader の既存パターンに合わせるため、`plugins/reviewable-html-workbench` は repo root への symlink として置く。`codex plugin marketplace add <repo>` で `.agents/plugins/marketplace.json` が読まれ、`reviewable-html-workbench` plugin は `source.path: "./plugins/reviewable-html-workbench"` から読み込まれる。
+この repo は plugin root と marketplace root を兼ねる。Codex marketplace loader の既存パターンに合わせるため、`plugins/reviewable-html-workbench-nekonade` は repo root への symlink として置く。`codex plugin marketplace add <repo>` で `.agents/plugins/marketplace.json` が読まれ、`reviewable-html-workbench-nekonade` plugin は `source.path: "./plugins/reviewable-html-workbench-nekonade"` から読み込まれる。
 
 ## ローカル登録手順
 
@@ -30,8 +30,8 @@ codex plugin marketplace add /private/tmp/reviewable-html-workbench
 
 検証済みの発火名は次の通り。
 
-- `reviewable-html-workbench:visual-html-renderer`
-- `reviewable-html-workbench:reviewable-design-doc`
+- `reviewable-html-workbench-nekonade:visual-html-renderer`
+- `reviewable-html-workbench-nekonade:reviewable-design-doc`
 
 ## 更新手順
 
@@ -41,7 +41,7 @@ plugin repo を更新したら、次の順で確認する。
 python3 -m json.tool .codex-plugin/plugin.json >/dev/null
 python3 -m json.tool .agents/plugins/marketplace.json >/dev/null
 python3 -m unittest discover -s tests
-codex plugin marketplace upgrade reviewable-html-workbench-local
+codex plugin marketplace upgrade reviewable-html-workbench-nekonade
 ```
 
 `upgrade` は登録済み marketplace cache を更新する操作なので、作業 agent が実行する場合はユーザー承認を取る。
@@ -63,9 +63,9 @@ bin/plugin-dev-switch.sh package
 ```
 
 `dev` は Claude 側の `~/.claude/plugins/cache/...` をこの repo への symlink に差し替える。
-Codex 側は先に `codex plugin add reviewable-html-workbench@reviewable-html-workbench-local --json` で
+Codex 側は先に `codex plugin add reviewable-html-workbench-nekonade@reviewable-html-workbench-nekonade --json` で
 installed state を作り、その後
-`~/.codex/plugins/cache/reviewable-html-workbench-local/reviewable-html-workbench/<version>` は
+`~/.codex/plugins/cache/reviewable-html-workbench-nekonade/reviewable-html-workbench-nekonade/<version>` は
 実ディレクトリのまま保持し、その中の `.codex-plugin`、`skills`、`scripts`、`templates` などを
 この repo への symlink に差し替える。Codex は version ディレクトリ自体が symlink だと
 installed 判定から外すため、この形にする。これにより、version bump や marketplace upgrade を待たずに

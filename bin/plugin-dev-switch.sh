@@ -30,7 +30,7 @@ if not p.exists():
     print('', end='')
     sys.exit(0)
 data = json.loads(p.read_text())
-entries = data.get('plugins', {}).get('reviewable-html-workbench@reviewable-html-workbench-local', [])
+entries = data.get('plugins', {}).get('reviewable-html-workbench-nekonade@reviewable-html-workbench-nekonade', [])
 if entries:
     print(entries[0].get('installPath', ''), end='')
 " 2>/dev/null)" || true
@@ -80,7 +80,7 @@ find_codex_cache_entry() {
 }
 
 codex_cache_base() {
-  printf '%s\n' "$HOME/.codex/plugins/cache/reviewable-html-workbench-local/reviewable-html-workbench"
+  printf '%s\n' "$HOME/.codex/plugins/cache/reviewable-html-workbench-nekonade/reviewable-html-workbench-nekonade"
 }
 
 codex_repo_version() {
@@ -107,7 +107,7 @@ ensure_codex_plugin_installed() {
     return 0
   fi
   command -v codex >/dev/null 2>&1 || die "codex command が見つかりません"
-  codex plugin add reviewable-html-workbench@reviewable-html-workbench-local --json >/dev/null \
+  codex plugin add reviewable-html-workbench-nekonade@reviewable-html-workbench-nekonade --json >/dev/null \
     || die "codex plugin add に失敗しました"
 }
 
@@ -155,11 +155,11 @@ move_stale_codex_entries_to_backup() {
     if [ -L "$candidate" ]; then
       target_path="$(readlink "$candidate")"
       [ "$target_path" = "$REPO_ROOT" ] || die "stale codex symlink target is not this repo: $candidate -> $target_path"
-      rm "$candidate" || die "stale codex dev symlink を削除できません: $candidate"
+      archive_entry_for_target codex "$candidate" || die "stale codex dev symlink を退避できません: $candidate"
     elif [ -d "$candidate" ]; then
       backup="$(backup_entry_for_target codex "$candidate")"
       if [ -e "$backup" ]; then
-        rm -rf "$candidate" || die "stale codex package cache を削除できません: $candidate"
+        archive_entry_for_target codex "$candidate" || die "stale codex package cache を退避できません: $candidate"
       else
         mkdir -p "$(dirname "$backup")" || die "backup directory を作成できません: $(dirname "$backup")"
         mv "$candidate" "$backup" || die "stale codex package cache を退避できません: $candidate -> $backup"
@@ -190,6 +190,26 @@ backup_entry_for_target() {
   cache_dir="$(dirname "$plugin_dir")"
   version="$(basename "$entry")"
   printf '%s\n' "$cache_dir/.rhw-plugin-dev-switch-backups/$target/$version"
+}
+
+archive_entry_for_target() {
+  local target entry backup archive_root timestamp destination counter
+  target="$1"
+  entry="$2"
+  if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+    return 0
+  fi
+  backup="$(backup_entry_for_target "$target" "$entry")"
+  timestamp="$(date '+%Y%m%d-%H%M%S')"
+  archive_root="$(dirname "$backup")/.trash/$timestamp"
+  destination="$archive_root/$(basename "$entry")"
+  counter=2
+  while [ -e "$destination" ] || [ -L "$destination" ]; do
+    destination="$archive_root/$(basename "$entry")-$counter"
+    counter=$((counter + 1))
+  done
+  mkdir -p "$archive_root" || die "退避先を作成できません: $archive_root"
+  mv "$entry" "$destination" || die "cache entry を退避できません: $entry -> $destination"
 }
 
 migrate_legacy_backup() {
@@ -245,14 +265,14 @@ switch_to_dev_one() {
     if [ -L "$entry" ]; then
       target_path="$(readlink "$entry")"
       [ "$target_path" = "$REPO_ROOT" ] || die "codex cache entry is a symlink to a different target: $target_path"
-      rm "$entry" || die "codex version symlink を削除できません: $entry"
+      archive_entry_for_target codex "$entry" || die "codex version symlink を退避できません: $entry"
     elif [ -d "$entry" ]; then
       if is_codex_dev_dir "$entry"; then
         echo "$target: already dev (directory with repo symlinks -> $entry)"
         return 0
       fi
       if [ -e "$backup" ]; then
-        rm -rf "$entry" || die "codex package cache を削除できません: $entry"
+        archive_entry_for_target codex "$entry" || die "codex package cache を退避できません: $entry"
       else
         mkdir -p "$(dirname "$backup")" || die "backup directory を作成できません: $(dirname "$backup")"
         mv "$entry" "$backup" || die "codex package cache を退避できません: $entry -> $backup"
@@ -303,19 +323,19 @@ switch_to_package_one() {
     if [ -d "$(codex_cache_base)" ]; then
       find "$(codex_cache_base)" -mindepth 1 -maxdepth 1 -type l -print | while IFS= read -r candidate; do
         if [ "$(readlink "$candidate")" = "$REPO_ROOT" ]; then
-          rm "$candidate" || die "codex dev symlink を削除できません: $candidate"
+          archive_entry_for_target codex "$candidate" || die "codex dev symlink を退避できません: $candidate"
         fi
       done
     fi
     if [ -L "$desired" ]; then
       if [ "$(readlink "$desired")" = "$REPO_ROOT" ]; then
-        rm "$desired" || die "codex dev symlink を削除できません: $desired"
+        archive_entry_for_target codex "$desired" || die "codex dev symlink を退避できません: $desired"
       else
         die "codex cache entry is a symlink to a different target: $(readlink "$desired")"
       fi
     elif [ -d "$desired" ]; then
       if is_codex_dev_dir "$desired"; then
-        rm -rf "$desired" || die "codex dev cache directory を削除できません: $desired"
+        archive_entry_for_target codex "$desired" || die "codex dev cache directory を退避できません: $desired"
       else
         echo "$target: already package (cache copy)"
         return 0
@@ -350,7 +370,7 @@ switch_to_package_one() {
   [ -L "$entry" ] || die "cache entry is not a symlink: $entry"
   [ -d "$backup" ] || die "backup not found: $backup"
 
-  rm "$entry"
+  archive_entry_for_target "$target" "$entry" || die "cache symlink を退避できません: $entry"
   mv "$backup" "$entry"
   echo "$target: switched to package (cache copy)"
 }

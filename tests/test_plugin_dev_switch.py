@@ -13,6 +13,11 @@ SCRIPT = ROOT / "bin/plugin-dev-switch.sh"
 
 
 class PluginDevSwitchTest(unittest.TestCase):
+    def test_script_never_uses_rm_commands(self) -> None:
+        script = SCRIPT.read_text(encoding="utf-8")
+        self.assertNotRegex(script, r"(?m)(?:^|[;&|]\s*|\s)rm(?:\s|$)")
+        self.assertNotIn("rm -rf", script)
+
     def test_switch_operates_on_claude_and_codex_entries_together(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -55,6 +60,8 @@ class PluginDevSwitchTest(unittest.TestCase):
             self.assertFalse(_backup_entry(home, "claude").exists())
             self.assertTrue(_backup_entry(home, "codex", "1.8.0").is_dir())
             self.assertFalse(_backup_entry(home, "codex", _codex_repo_version()).exists())
+            self.assertTrue(_trash_entries(home, "claude"))
+            self.assertTrue(_trash_entries(home, "codex"))
 
     def test_status_reports_missing_targets_without_switching_only_one_side(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,7 +114,7 @@ class PluginDevSwitchTest(unittest.TestCase):
 
             self.assertIn("codex: switched to dev", result.stdout)
             self.assertIn(
-                "plugin add reviewable-html-workbench@reviewable-html-workbench-local --json",
+                "plugin add reviewable-html-workbench-nekonade@reviewable-html-workbench-nekonade --json",
                 log.read_text(encoding="utf-8"),
             )
 
@@ -126,7 +133,7 @@ class PluginDevSwitchTest(unittest.TestCase):
             codex.write_text(
                 "#!/bin/sh\n"
                 "printf '%s\\n' \"$*\" >> \"$HOME/codex.log\"\n"
-                f"mkdir -p \"$HOME/.codex/plugins/cache/reviewable-html-workbench-local/reviewable-html-workbench/{version}\"\n",
+                f"mkdir -p \"$HOME/.codex/plugins/cache/reviewable-html-workbench-nekonade/reviewable-html-workbench-nekonade/{version}\"\n",
                 encoding="utf-8",
             )
             codex.chmod(0o755)
@@ -137,13 +144,39 @@ class PluginDevSwitchTest(unittest.TestCase):
             self.assertTrue(dev_entry.is_dir())
             self.assertFalse((dev_entry / ".rhw-plugin-dev-mode").exists())
             self.assertIn(
-                "plugin add reviewable-html-workbench@reviewable-html-workbench-local --json",
+                "plugin add reviewable-html-workbench-nekonade@reviewable-html-workbench-nekonade --json",
                 log.read_text(encoding="utf-8"),
             )
 
+    def test_dev_switch_does_not_touch_upstream_author_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_claude_cache(home)
+            _make_codex_cache(home, "1.8.0")
+            author_claude = (
+                home
+                / ".claude/plugins/cache/reviewable-html-workbench-local/reviewable-html-workbench/1.22.0"
+            )
+            author_codex = (
+                home
+                / ".codex/plugins/cache/reviewable-html-workbench-local/reviewable-html-workbench/1.22.0"
+            )
+            for entry in (author_claude, author_codex):
+                entry.mkdir(parents=True)
+                (entry / "author-marker.txt").write_text("untouched\n", encoding="utf-8")
+
+            _run(home, "dev")
+
+            for entry in (author_claude, author_codex):
+                self.assertTrue(entry.is_dir())
+                self.assertEqual(
+                    (entry / "author-marker.txt").read_text(encoding="utf-8"),
+                    "untouched\n",
+                )
+
 
 def _make_claude_cache(home: Path) -> Path:
-    entry = home / ".claude/plugins/cache/reviewable-html-workbench-local/reviewable-html-workbench/1.8.0"
+    entry = home / ".claude/plugins/cache/reviewable-html-workbench-nekonade/reviewable-html-workbench-nekonade/1.8.0"
     entry.mkdir(parents=True)
     (entry / "marker.txt").write_text("package\n", encoding="utf-8")
     installed = home / ".claude/plugins/installed_plugins.json"
@@ -152,7 +185,7 @@ def _make_claude_cache(home: Path) -> Path:
         json.dumps(
             {
                 "plugins": {
-                    "reviewable-html-workbench@reviewable-html-workbench-local": [
+                    "reviewable-html-workbench-nekonade@reviewable-html-workbench-nekonade": [
                         {"installPath": str(entry)}
                     ]
                 }
@@ -165,24 +198,35 @@ def _make_claude_cache(home: Path) -> Path:
 
 
 def _make_codex_cache(home: Path, version: str) -> Path:
-    entry = home / f".codex/plugins/cache/reviewable-html-workbench-local/reviewable-html-workbench/{version}"
+    entry = home / f".codex/plugins/cache/reviewable-html-workbench-nekonade/reviewable-html-workbench-nekonade/{version}"
     entry.mkdir(parents=True)
     (entry / "marker.txt").write_text("package\n", encoding="utf-8")
     return entry
 
 
 def _backup_entry(home: Path, target: str, version: str = "1.8.0") -> Path:
-    cache_root = home / f".{target}/plugins/cache/reviewable-html-workbench-local"
+    cache_root = home / f".{target}/plugins/cache/reviewable-html-workbench-nekonade"
     return cache_root / f".rhw-plugin-dev-switch-backups/{target}/{version}"
 
 
 def _codex_dev_entry(home: Path) -> Path:
     version = _codex_repo_version()
-    return home / f".codex/plugins/cache/reviewable-html-workbench-local/reviewable-html-workbench/{version}"
+    return home / f".codex/plugins/cache/reviewable-html-workbench-nekonade/reviewable-html-workbench-nekonade/{version}"
 
 
 def _codex_repo_version() -> str:
     return json.loads((ROOT / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))["version"]
+
+
+def _trash_entries(home: Path, target: str) -> list[Path]:
+    root = (
+        home
+        / f".{target}/plugins/cache/reviewable-html-workbench-nekonade"
+        / f".rhw-plugin-dev-switch-backups/{target}/.trash"
+    )
+    if not root.is_dir():
+        return []
+    return [path for path in root.rglob("*") if path.is_file() or path.is_symlink()]
 
 
 def _run(

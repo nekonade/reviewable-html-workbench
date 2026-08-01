@@ -200,7 +200,7 @@
 
     const eyebrow = clone.querySelector(".eyebrow");
     if (eyebrow) {
-      eyebrow.innerHTML = '<a href="https://github.com/u-ichi/reviewable-html-workbench" ' +
+      eyebrow.innerHTML = '<a href="https://github.com/nekonade/reviewable-html-workbench" ' +
         'style="color:inherit;text-decoration:none;" target="_blank" rel="noopener">' +
         escapeHtml(eyebrow.textContent.trim()) + "</a>";
     }

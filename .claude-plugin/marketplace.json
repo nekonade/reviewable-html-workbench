@@ -1,21 +1,21 @@
 {
-  "name": "reviewable-html-workbench-local",
+  "name": "reviewable-html-workbench-nekonade",
   "owner": {
-    "name": "u1"
+    "name": "nekonade"
   },
   "metadata": {
     "description": "Reviewable HTML Workbench — generate reviewable HTML documents with preview and review comment support.",
-    "version": "1.22.0"
+    "version": "1.22.1"
   },
   "plugins": [
     {
-      "name": "reviewable-html-workbench",
+      "name": "reviewable-html-workbench-nekonade",
       "description": "Generate reviewable HTML documents, serve previews, collect comments, and feed review outcomes back into agent workflows.",
-      "version": "1.22.0",
+      "version": "1.22.1",
       "author": {
-        "name": "u1"
+        "name": "nekonade"
       },
-      "source": "./plugins/reviewable-html-workbench"
+      "source": "./plugins/reviewable-html-workbench-nekonade"
     }
   ]
 }

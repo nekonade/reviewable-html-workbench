@@ -19,7 +19,7 @@ class ProjectLayoutTest(unittest.TestCase):
             path = ROOT / relative
             self.assertTrue(path.exists(), relative)
             payload = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(payload["name"], "reviewable-html-workbench")
+            self.assertEqual(payload["name"], "reviewable-html-workbench-nekonade")
             self.assertEqual(payload["skills"], "./skills/")
 
     def test_all_version_files_are_in_sync(self) -> None:
@@ -31,27 +31,32 @@ class ProjectLayoutTest(unittest.TestCase):
 
         version = claude["version"]
         self.assertTrue(version, "version must not be empty")
+        self.assertEqual(version, "1.22.1")
         self.assertEqual(codex["version"], version, ".codex-plugin/plugin.json")
         self.assertEqual(marketplace["metadata"]["version"], version, "marketplace metadata.version")
         self.assertEqual(marketplace["plugins"][0]["version"], version, "marketplace plugins[0].version")
         self.assertEqual(pyproject["project"]["version"], version, "pyproject.toml")
+        self.assertEqual(pyproject["project"]["name"], "reviewable-html-workbench-nekonade")
 
     def test_codex_marketplace_entry_points_to_plugin_root(self) -> None:
         path = ROOT / ".agents" / "plugins" / "marketplace.json"
         self.assertTrue(path.exists())
         payload = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(payload["name"], "reviewable-html-workbench-local")
+        self.assertEqual(payload["name"], "reviewable-html-workbench-nekonade")
 
         plugins = payload["plugins"]
         self.assertEqual(len(plugins), 1)
         plugin = plugins[0]
-        self.assertEqual(plugin["name"], "reviewable-html-workbench")
-        self.assertEqual(plugin["source"], {"source": "local", "path": "./plugins/reviewable-html-workbench"})
+        self.assertEqual(plugin["name"], "reviewable-html-workbench-nekonade")
+        self.assertEqual(
+            plugin["source"],
+            {"source": "local", "path": "./plugins/reviewable-html-workbench-nekonade"},
+        )
         self.assertEqual(plugin["policy"]["installation"], "INSTALLED_BY_DEFAULT")
         self.assertEqual(plugin["policy"]["authentication"], "ON_INSTALL")
         self.assertEqual(plugin["category"], "Productivity")
 
-        plugin_link = ROOT / "plugins" / "reviewable-html-workbench"
+        plugin_link = ROOT / "plugins" / "reviewable-html-workbench-nekonade"
         self.assertTrue(plugin_link.exists())
         self.assertEqual(plugin_link.resolve(), ROOT)
 
@@ -59,8 +64,8 @@ class ProjectLayoutTest(unittest.TestCase):
         payload = json.loads((ROOT / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
         for field in ["name", "version", "description", "author", "license", "keywords", "skills", "interface"]:
             self.assertIn(field, payload)
-        self.assertEqual(payload["repository"], "https://github.com/u-ichi/reviewable-html-workbench")
-        self.assertEqual(payload["homepage"], "https://github.com/u-ichi/reviewable-html-workbench")
+        self.assertEqual(payload["repository"], "https://github.com/nekonade/reviewable-html-workbench")
+        self.assertEqual(payload["homepage"], "https://github.com/nekonade/reviewable-html-workbench")
 
         interface = payload["interface"]
         for field in [
@@ -81,6 +86,17 @@ class ProjectLayoutTest(unittest.TestCase):
         self.assertIn("Render this as a visual HTML report", interface["defaultPrompt"])
         self.assertIn("Preview this plan as HTML", interface["defaultPrompt"])
 
+    def test_claude_marketplace_uses_fork_identity(self) -> None:
+        payload = json.loads(
+            (ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(payload["name"], "reviewable-html-workbench-nekonade")
+        self.assertEqual(payload["plugins"][0]["name"], "reviewable-html-workbench-nekonade")
+        self.assertEqual(
+            payload["plugins"][0]["source"],
+            "./plugins/reviewable-html-workbench-nekonade",
+        )
+
     def test_required_skills_exist(self) -> None:
         for skill in ["visual-html-renderer", "reviewable-design-doc", "plan-preview"]:
             path = ROOT / "skills" / skill / "SKILL.md"
@@ -89,6 +105,14 @@ class ProjectLayoutTest(unittest.TestCase):
             self.assertIn("description:", text)
             self.assertIn("Triggers:", text)
             self.assertIn("使用しない場面:", text)
+
+    def test_rendered_document_links_point_to_fork_repository(self) -> None:
+        expected = "https://github.com/nekonade/reviewable-html-workbench"
+        upstream = "https://github.com/u-ichi/reviewable-html-workbench"
+        for relative in ("templates/report.html.j2", "templates/assets/publish-export.js"):
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertIn(expected, text, relative)
+            self.assertNotIn(upstream, text, relative)
 
     def test_plan_preview_hooks_define_plan_mode_pretooluse_matchers(self) -> None:
         path = ROOT / "hooks" / "hooks.json"

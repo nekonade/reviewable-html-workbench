@@ -1,14 +1,14 @@
 {
-  "name": "reviewable-html-workbench-local",
+  "name": "reviewable-html-workbench-nekonade",
   "interface": {
-    "displayName": "Reviewable HTML Workbench"
+    "displayName": "Reviewable HTML Workbench (nekonade)"
   },
   "plugins": [
     {
-      "name": "reviewable-html-workbench",
+      "name": "reviewable-html-workbench-nekonade",
       "source": {
         "source": "local",
-        "path": "./plugins/reviewable-html-workbench"
+        "path": "./plugins/reviewable-html-workbench-nekonade"
       },
       "policy": {
         "installation": "INSTALLED_BY_DEFAULT",

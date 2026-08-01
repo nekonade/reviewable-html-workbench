@@ -37,6 +37,9 @@ from scripts.html_review_workbench.validate_bundle import validate_bundle
 
 def _fail(exc: Exception, **extra: object) -> int:
     payload = {"status": "failed", "error": str(exc)}
+    error_code = getattr(exc, "error_code", None)
+    if isinstance(error_code, str) and error_code:
+        payload["error_code"] = error_code
     payload.update(extra)
     print(json.dumps(payload, ensure_ascii=False))
     return 2
@@ -156,7 +159,7 @@ def preview(args: argparse.Namespace) -> int:
             port=args.port,
         )
     except PreviewConfigurationError as exc:
-        return _fail(exc, root=args.root, mode=args.mode)
+        return _fail(exc, mode=args.mode)
     print(json.dumps(session.to_payload(), ensure_ascii=False))
     return 0
 

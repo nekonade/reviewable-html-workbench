@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import io
 import json
+import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -21,6 +23,102 @@ class CliHelpersTest(unittest.TestCase):
             stdout.getvalue().strip(),
             '{"status": "failed", "error": "bad config", "root": "/tmp/root", "mode": "local"}',
         )
+
+    def test_fail_includes_stable_error_code_without_runtime_details(self) -> None:
+        from scripts.html_review_workbench.cli import _fail
+        from scripts.html_review_workbench.preview_server import PreviewConfigurationError
+
+        stdout = io.StringIO()
+        error = PreviewConfigurationError(
+            "preview server failed before becoming ready: bind_not_permitted",
+            error_code="bind_not_permitted",
+        )
+        with redirect_stdout(stdout):
+            exit_code = _fail(error, root="/tmp/root", mode="local")
+
+        self.assertEqual(exit_code, 2)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["error_code"], "bind_not_permitted")
+        self.assertNotIn("Operation not permitted", stdout.getvalue())
+
+    def test_preview_cli_omits_root_and_child_details_on_startup_failure(self) -> None:
+        from scripts.html_review_workbench.cli import main
+
+        class _FailedPreviewProcess:
+            pid = 51234
+
+            def __init__(self) -> None:
+                self.stdout = io.BytesIO(
+                    b'{"ready": false, "error_code": "bind_not_permitted"}\n'
+                    b'STDERR_MARKER Operation not permitted /Users/private/secret\n'
+                )
+
+            def poll(self) -> int:
+                return 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "sensitive-preview-root"
+            root.mkdir()
+            (root / "index.html").write_text("<h1>Preview</h1>", encoding="utf-8")
+            stdout = io.StringIO()
+            argv = [
+                "html-review-workbench",
+                "preview",
+                "--root",
+                str(root),
+                "--mode",
+                "local",
+            ]
+            with patch(
+                "scripts.html_review_workbench.preview_server.subprocess.Popen",
+                return_value=_FailedPreviewProcess(),
+            ):
+                with patch.object(sys, "argv", argv):
+                    with redirect_stdout(stdout):
+                        exit_code = main()
+
+        self.assertEqual(exit_code, 2)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(
+            payload,
+            {
+                "status": "failed",
+                "error": "preview server failed before becoming ready: bind_not_permitted",
+                "error_code": "bind_not_permitted",
+                "mode": "local",
+            },
+        )
+        for secret in (str(root), "STDERR_MARKER", "Operation not permitted", "/Users/private"):
+            self.assertNotIn(secret, stdout.getvalue())
+
+    def test_preview_cli_missing_root_does_not_echo_input_path(self) -> None:
+        from scripts.html_review_workbench.cli import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "private-missing-root"
+            stdout = io.StringIO()
+            argv = [
+                "html-review-workbench",
+                "preview",
+                "--root",
+                str(missing),
+                "--mode",
+                "local",
+            ]
+            with patch.object(sys, "argv", argv):
+                with redirect_stdout(stdout):
+                    exit_code = main()
+
+            self.assertEqual(exit_code, 2)
+            self.assertEqual(
+                json.loads(stdout.getvalue()),
+                {
+                    "status": "failed",
+                    "error": "preview root does not exist",
+                    "mode": "local",
+                },
+            )
+            self.assertNotIn(str(missing), stdout.getvalue())
 
     def test_active_session_base_url_returns_none_for_malformed_manifest(self) -> None:
         from scripts.html_review_workbench.cli import active_session_base_url

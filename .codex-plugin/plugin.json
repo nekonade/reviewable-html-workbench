@@ -1,14 +1,14 @@
 {
-  "name": "reviewable-html-workbench",
-  "version": "1.22.0",
+  "name": "reviewable-html-workbench-nekonade",
+  "version": "1.22.1",
   "description": "Generate reviewable HTML documents, serve previews, collect comments, and feed review outcomes back into agent workflows.",
   "author": {
-    "name": "u1",
+    "name": "nekonade",
     "email": "",
     "url": ""
   },
-  "homepage": "https://github.com/u-ichi/reviewable-html-workbench",
-  "repository": "https://github.com/u-ichi/reviewable-html-workbench",
+  "homepage": "https://github.com/nekonade/reviewable-html-workbench",
+  "repository": "https://github.com/nekonade/reviewable-html-workbench",
   "license": "MIT",
   "keywords": [
     "html",
@@ -19,10 +19,10 @@
   ],
   "skills": "./skills/",
   "interface": {
-    "displayName": "Reviewable HTML Workbench",
+    "displayName": "Reviewable HTML Workbench (nekonade)",
     "shortDescription": "Create reviewable HTML docs and process comments.",
     "longDescription": "Generate visual HTML documents, start local or Tailscale preview servers, capture review comments, reply from agents, and apply feedback back into design documents.",
-    "developerName": "u1",
+    "developerName": "nekonade",
     "category": "Productivity",
     "capabilities": [
       "Write",

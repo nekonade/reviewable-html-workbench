@@ -11,7 +11,7 @@ Contributions in English or Japanese are welcome.
 1. Clone the repository.
 
    ```bash
-   git clone https://github.com/u-ichi/reviewable-html-workbench.git
+   git clone https://github.com/nekonade/reviewable-html-workbench.git
    cd reviewable-html-workbench
    ```
 

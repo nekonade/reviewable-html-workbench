@@ -76,12 +76,8 @@ def run_watch(
                             data = json.loads(event_data)
                         except json.JSONDecodeError:
                             data = {"raw": event_data}
-                        if data.get("source") != "agent":
-                            output = {"event": event_type, "id": event_id, "data": data}
-                            if root is not None:
-                                gate_info = _check_gate_status(root)
-                                if gate_info is not None:
-                                    output["gate"] = gate_info
+                        output = _comment_event_output(event_type, event_id, data, root)
+                        if output is not None:
                             print(json.dumps(output, ensure_ascii=False), flush=True)
                     if event_id:
                         last_event_id = event_id
@@ -100,8 +96,25 @@ def run_watch(
                 pass
 
 
+def _comment_event_output(
+    event_type: str,
+    event_id: str,
+    data: dict[str, object],
+    root: Path | None,
+) -> dict[str, object] | None:
+    """watch-comments が処理すべきブラウザ由来のコメント更新だけを整形する。"""
+    if event_type != "comment_updated" or data.get("source") == "agent":
+        return None
+    output: dict[str, object] = {"event": event_type, "id": event_id, "data": data}
+    if root is not None:
+        gate_info = _check_gate_status(root)
+        if gate_info is not None:
+            output["gate"] = gate_info
+    return output
+
+
 def send_notify(server_url: str, message: str = "", auth_token: str | None = None) -> int:
-    """POST a document_updated event to the preview server."""
+    """index.html の実変更を確認し、必要な場合だけ更新イベントを配信する。"""
     try:
         result = post_event(
             server_url,

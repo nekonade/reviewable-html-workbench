@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import hmac
 import json
 import re
@@ -25,6 +26,91 @@ DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
 
 
 STATE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+class DocumentRevisionTracker:
+    """index.html の実内容を基準に更新通知を一度だけ配信する。"""
+
+    def __init__(self, root: Path, event_bus: EventBus) -> None:
+        self.root = root.resolve()
+        self.index_path = self.root / "index.html"
+        self.event_bus = event_bus
+        self._lock = threading.Lock()
+        self._revision = self._read_current_revision()
+
+    @property
+    def revision(self) -> str | None:
+        with self._lock:
+            return self._revision
+
+    def publish_if_changed(
+        self,
+        *,
+        source: str,
+        message: str = "",
+        stability_delay: float = 0.0,
+    ) -> dict[str, object]:
+        """安定した新しい内容だけを配信し、呼び出し結果を返す。"""
+        candidate = self._read_current_revision()
+        with self._lock:
+            known_revision = self._revision
+        if candidate is None:
+            return {
+                "changed": False,
+                "reason": "document_unavailable",
+                "revision": known_revision,
+            }
+        if candidate == known_revision:
+            return {
+                "changed": False,
+                "reason": "document_not_changed",
+                "revision": candidate,
+            }
+
+        if stability_delay > 0:
+            time.sleep(stability_delay)
+            settled_candidate = self._read_current_revision()
+            if settled_candidate != candidate:
+                return {
+                    "changed": False,
+                    "reason": "document_not_stable",
+                    "revision": known_revision,
+                }
+
+        with self._lock:
+            if candidate == self._revision:
+                return {
+                    "changed": False,
+                    "reason": "document_not_changed",
+                    "revision": candidate,
+                }
+            self._revision = candidate
+            data: dict[str, object] = {"source": source, "revision": candidate}
+            if message:
+                data["message"] = message
+            self.event_bus.publish("document_updated", data)
+        return {"changed": True, "reason": "document_changed", "revision": candidate}
+
+    def _read_current_revision(self) -> str | None:
+        """root 内の安定して読めた index.html の内容hashを返す。"""
+        try:
+            resolved = self.index_path.resolve(strict=True)
+            resolved.relative_to(self.root)
+            before = resolved.stat()
+            if not resolved.is_file():
+                return None
+            content = resolved.read_bytes()
+            after = resolved.stat()
+        except (OSError, ValueError):
+            return None
+        if (
+            before.st_ino != after.st_ino
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or len(content) != after.st_size
+        ):
+            return None
+        return hashlib.sha256(content).hexdigest()
 
 
 class ReviewPreviewHandler(SimpleHTTPRequestHandler):
@@ -53,12 +139,17 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
         root: Path,
         event_bus: EventBus,
         auth_token: str | None = None,
+        document_revision_tracker: DocumentRevisionTracker | None = None,
         **kwargs: object,
     ) -> None:
         self.root = root.resolve()
         self.store = CommentStore(self.root)
         self.event_bus = event_bus
         self.auth_token = auth_token
+        self.document_revision_tracker = document_revision_tracker or DocumentRevisionTracker(
+            self.root,
+            event_bus,
+        )
         super().__init__(*args, directory=str(self.root), **kwargs)
 
     def end_headers(self) -> None:
@@ -122,6 +213,15 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
             return
         event_type = body.get("type", "custom")
         data = {k: v for k, v in body.items() if k != "type"}
+        if event_type == "document_updated":
+            message = data.get("message", "")
+            result = self.document_revision_tracker.publish_if_changed(
+                source=str(data.get("source", "agent")),
+                message=message if isinstance(message, str) else "",
+                stability_delay=0.2,
+            )
+            self._send_json({"ok": True, "event_type": event_type, **result})
+            return
         self.event_bus.publish(event_type, data)
         self._send_json({"ok": True, "event_type": event_type})
 
@@ -282,18 +382,13 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
         self._send_json({"ok": True, "path": f"annotations/state/{name}"})
 
     def _handle_sse(self) -> None:
+        last_id = _resolve_sse_cursor(self.headers.get("Last-Event-ID"), self.event_bus)
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
-
-        last_id_str = self.headers.get("Last-Event-ID", "0")
-        try:
-            last_id = int(last_id_str)
-        except ValueError:
-            last_id = 0
 
         try:
             for event in self.event_bus.subscribe(last_event_id=last_id):
@@ -360,7 +455,14 @@ def serve(
         {"_last_activity": 0.0, "_lock": threading.Lock()},
     )
     event_bus = EventBus()
-    handler = partial(handler_class, root=root, event_bus=event_bus, auth_token=auth_token)
+    document_revision_tracker = DocumentRevisionTracker(root, event_bus)
+    handler = partial(
+        handler_class,
+        root=root,
+        event_bus=event_bus,
+        auth_token=auth_token,
+        document_revision_tracker=document_revision_tracker,
+    )
     servers: list[ThreadingHTTPServer] = []
     try:
         actual_port = port
@@ -405,6 +507,7 @@ def serve(
                 idle_timeout=idle_timeout,
             )
         _start_comments_file_watcher(root, event_bus)
+        _start_document_file_watcher(document_revision_tracker)
         for index, server in enumerate(servers[1:], start=1):
             threading.Thread(
                 target=server.serve_forever,
@@ -491,6 +594,16 @@ def _content_length(handler: SimpleHTTPRequestHandler) -> int:
     if length <= 0:
         raise CommentStoreError("request body is required")
     return length
+
+
+def _resolve_sse_cursor(raw_last_event_id: str | None, event_bus: EventBus) -> int:
+    """新規接続では過去を流さず、明示された再接続cursorだけを尊重する。"""
+    if raw_last_event_id is None:
+        return event_bus.last_id
+    try:
+        return max(0, int(raw_last_event_id))
+    except ValueError:
+        return event_bus.last_id
 
 
 def _start_owner_watchdog(
@@ -583,4 +696,23 @@ def _start_comments_file_watcher(
                 event_bus.publish("comment_updated", {"source": "file_watcher"})
 
     thread = threading.Thread(target=watch, name="comments-file-watcher", daemon=True)
+    thread.start()
+
+
+def _start_document_file_watcher(
+    tracker: DocumentRevisionTracker,
+    interval: float = 2.0,
+    stability_delay: float = 0.2,
+) -> None:
+    """index.html の安定した実内容変更を自動検知する。"""
+
+    def watch() -> None:
+        while True:
+            time.sleep(interval)
+            tracker.publish_if_changed(
+                source="file_watcher",
+                stability_delay=stability_delay,
+            )
+
+    thread = threading.Thread(target=watch, name="document-file-watcher", daemon=True)
     thread.start()

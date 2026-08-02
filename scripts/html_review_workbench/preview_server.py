@@ -24,10 +24,12 @@ from scripts.html_review_workbench.preview_host_resolve import (
     is_rfc1918_lan_ipv4,
 )
 from scripts.html_review_workbench.preview_runtime import (
+    DocumentRevisionTracker,
     ReviewPreviewHandler,
     _content_length,
     _run_grace_period,
     _start_comments_file_watcher,
+    _start_document_file_watcher,
     _start_idle_watchdog,
     _start_owner_watchdog,
     serve,

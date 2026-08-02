@@ -374,11 +374,11 @@ python3 -m scripts.html_review_workbench.cli check-gates \
 2. `resolved_actionable` の各スレッドについて、スレッド全体の議論を読み、修正が必要か判断する。
 3. 必要な修正を document model に適用する。
 4. `render` CLI で再生成する。
-5. `notify-update --root <dir> --message "コメント反映済み"` でブラウザに更新通知を送る。
+5. `notify-update --root <dir> --message "コメント反映済み"` で、再生成後の `index.html` が実際に変化したことをpreview serverへ確認させる。
 
 ### 修正完了のブラウザ通知
 
-`notify-update` を実行すると、preview server 経由でブラウザに SSE イベントが送られ、画面上部にバナーが表示される。ユーザーは自分のタイミングでリロードして確認できる。自動リロードはしない。
+preview serverは `index.html` の実内容を自動監視する。内容のリビジョンが変化した場合だけSSEイベントを一度送り、画面上部にバナーを表示する。`notify-update` は同じ判定を即時実行する互換コマンドであり、内容が変わっていない場合は `changed: false`, `reason: document_not_changed` の安全なno-opになる。コメント、返信、解決状態だけの更新ではバナーを表示せず、既存の `comment_updated` で画面内同期する。ユーザーは自分のタイミングでリロードして確認でき、自動リロードはしない。
 
 ```bash
 python3 -m scripts.html_review_workbench.cli notify-update \
@@ -388,7 +388,7 @@ python3 -m scripts.html_review_workbench.cli notify-update \
 
 ## Automatic Comment Reply and Resolution Gate
 
-After preview startup, monitor browser comment events with `watch-comments`. On each `comment_updated` event, run `ingest-review`, identify clarification threads, write same-thread replies with `add-reply`, and avoid design edits while unresolved clarification threads remain. Before applying any document changes, run `check-gates`. Apply resolved actionable feedback to the document model, re-render, and use `notify-update` so the browser shows an update notice without forcing an automatic reload.
+After preview startup, monitor browser comment events with `watch-comments`. On each `comment_updated` event, run `ingest-review`, identify clarification threads, write same-thread replies with `add-reply`, and avoid design edits while unresolved clarification threads remain. Before applying any document changes, run `check-gates`. Apply resolved actionable feedback to the document model and re-render. The preview server shows a manual reload notice only when the actual `index.html` content revision changes; `notify-update` performs the same revision check immediately and is a safe no-op when the document is unchanged. Comment-only changes stay in the existing in-page `comment_updated` synchronization path.
 
 ## CodexでのCLI呼び出し
 
@@ -501,7 +501,7 @@ python3 -m scripts.html_review_workbench.cli watch-comments \
   --root <output-dir>
 ```
 
-ドキュメント更新通知をブラウザへ送信:
+ドキュメント実更新を確認し、必要な場合だけブラウザへ通知:
 
 ```bash
 python3 -m scripts.html_review_workbench.cli notify-update \

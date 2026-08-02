@@ -193,7 +193,7 @@ python3 -m scripts.html_review_workbench.cli <command>
 | `add-reply` | Add an agent reply to a comment thread in `comments.json`. |
 | `check-gates` | Check whether unresolved clarification threads block document updates. |
 | `watch-comments` | Stream browser comment change events from a running preview. |
-| `notify-update` | Notify the browser that the document has been updated. |
+| `notify-update` | Check the actual `index.html` revision and notify the browser only when it changed. |
 
 ## Schemas
 

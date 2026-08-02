@@ -158,21 +158,29 @@ def _read_comments(root: Path) -> dict[str, object]:
 
 
 def _read_sse_event(url: str) -> dict[str, object]:
-    with urllib.request.urlopen(url, timeout=5) as response:
+    request = urllib.request.Request(url, headers={"Last-Event-ID": "0"})
+    with urllib.request.urlopen(request, timeout=5) as response:
         event: dict[str, object] = {}
         data = ""
         while True:
-            line = response.readline().decode("utf-8").strip()
+            raw_line = response.readline()
+            if not raw_line:
+                raise EOFError("SSE stream ended before the agent comment event")
+            line = raw_line.decode("utf-8").strip()
             if line == "":
-                break
+                if event and data:
+                    event["data"] = json.loads(data)
+                    if isinstance(event["data"], dict) and event["data"].get("source") == "agent":
+                        return event
+                event = {}
+                data = ""
+                continue
             if line.startswith("id: "):
                 event["id"] = line[4:]
             elif line.startswith("event: "):
                 event["event"] = line[7:]
             elif line.startswith("data: "):
                 data = line[6:]
-        event["data"] = json.loads(data)
-        return event
 
 
 def _thread(thread_id: str, *, comment: str = "Please update this section.") -> dict[str, object]:

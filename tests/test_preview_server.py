@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import tempfile
 import unittest
@@ -21,6 +22,8 @@ from scripts.html_review_workbench.preview_server import (
     resolve_bind,
     start_preview,
 )
+from scripts.html_review_workbench.event_bus import EventBus
+from scripts.html_review_workbench.preview_runtime import _resolve_sse_cursor
 from scripts.html_review_workbench.preview_host_resolve import (
     ENV_TAILSCALE_BIN,
     ENV_TAILSCALE_IP,
@@ -470,7 +473,10 @@ class PreviewServerTest(unittest.TestCase):
                 written = json.loads((root / "annotations/comments.json").read_text(encoding="utf-8"))
                 self.assertEqual(written["comments"][0]["id"], "cmt-1")
 
-                event = _read_sse_event(session.url.replace("/index.html", "/events"))
+                event = _read_sse_event(
+                    session.url.replace("/index.html", "/events"),
+                    last_event_id="0",
+                )
                 self.assertEqual(event["event"], "comment_updated")
                 self.assertEqual(event["data"]["source"], "browser")
             finally:
@@ -478,7 +484,7 @@ class PreviewServerTest(unittest.TestCase):
                 session.process.terminate()
                 session.process.wait(timeout=5)
 
-    def test_preview_server_posts_custom_events_to_sse(self) -> None:
+    def test_document_update_post_is_no_op_until_index_content_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "index.html").write_text("<h1>Preview</h1>", encoding="utf-8")
@@ -486,27 +492,93 @@ class PreviewServerTest(unittest.TestCase):
             session = start_preview(root, "local", owner_pid=os.getpid(), idle_timeout=0)
             try:
                 events_url = session.url.replace("/index.html", "/events")
-                request = urllib.request.Request(
+                unchanged = _post_event(
                     events_url,
-                    data=json.dumps(
-                        {
-                            "type": "document_updated",
-                            "message": "Rendered new document model.",
-                            "source": "agent",
-                        }
-                    ).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
+                    {
+                        "type": "document_updated",
+                        "message": "Rendered new document model.",
+                        "source": "agent",
+                    },
                 )
-                with urllib.request.urlopen(request, timeout=5) as response:
-                    self.assertEqual(response.status, 200)
-                    result = json.loads(response.read().decode("utf-8"))
-                    self.assertEqual(result["event_type"], "document_updated")
+                self.assertFalse(unchanged["changed"])
+                self.assertEqual(unchanged["reason"], "document_not_changed")
 
-                event = _read_sse_event(events_url)
+                (root / "index.html").write_text("<h1>Updated preview</h1>", encoding="utf-8")
+                changed = _post_event(
+                    events_url,
+                    {
+                        "type": "document_updated",
+                        "message": "Rendered new document model.",
+                        "source": "agent",
+                    },
+                )
+                duplicate = _post_event(events_url, {"type": "document_updated"})
+                self.assertTrue(changed["changed"])
+                self.assertFalse(duplicate["changed"])
+
+                event = _read_sse_event(events_url, last_event_id="0")
                 self.assertEqual(event["event"], "document_updated")
                 self.assertEqual(event["data"]["source"], "agent")
                 self.assertEqual(event["data"]["message"], "Rendered new document model.")
+            finally:
+                self.assertIsNotNone(session.process)
+                session.process.terminate()
+                session.process.wait(timeout=5)
+
+    def test_preview_server_keeps_non_document_custom_event_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<h1>Preview</h1>", encoding="utf-8")
+
+            session = start_preview(root, "local", owner_pid=os.getpid(), idle_timeout=0)
+            try:
+                events_url = session.url.replace("/index.html", "/events")
+                result = _post_event(events_url, {"type": "custom_ping", "value": 1})
+                self.assertEqual(result, {"ok": True, "event_type": "custom_ping"})
+                event = _read_sse_event(events_url, last_event_id="0")
+                self.assertEqual(event["event"], "custom_ping")
+                self.assertEqual(event["data"]["value"], 1)
+            finally:
+                self.assertIsNotNone(session.process)
+                session.process.terminate()
+                session.process.wait(timeout=5)
+
+    def test_sse_cursor_skips_history_only_when_header_is_absent(self) -> None:
+        event_bus = EventBus()
+        event_bus.publish("document_updated", {"revision": "old"})
+
+        self.assertEqual(_resolve_sse_cursor(None, event_bus), event_bus.last_id)
+        self.assertEqual(_resolve_sse_cursor("0", event_bus), 0)
+        self.assertEqual(_resolve_sse_cursor("invalid", event_bus), event_bus.last_id)
+        self.assertEqual(_resolve_sse_cursor("-1", event_bus), 0)
+
+    def test_new_sse_connection_skips_old_event_but_receives_event_after_connection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<h1>Preview</h1>", encoding="utf-8")
+            session = start_preview(root, "local", owner_pid=os.getpid(), idle_timeout=0)
+            try:
+                events_url = session.url.replace("/index.html", "/events")
+                _post_event(events_url, {"type": "old_event", "value": "old"})
+                connected = threading.Event()
+                received: list[dict[str, object]] = []
+
+                def collect_new_event() -> None:
+                    request = urllib.request.Request(events_url)
+                    with urllib.request.urlopen(request, timeout=5) as response:
+                        connected.set()
+                        received.append(_read_sse_response(response))
+
+                collector = threading.Thread(target=collect_new_event, daemon=True)
+                collector.start()
+                self.assertTrue(connected.wait(timeout=5))
+                _post_event(events_url, {"type": "new_event", "value": "new"})
+                collector.join(timeout=5)
+
+                self.assertEqual(len(received), 1)
+                self.assertEqual(received[0]["event"], "new_event")
+                replayed = _read_sse_event(events_url, last_event_id="0")
+                self.assertEqual(replayed["event"], "old_event")
             finally:
                 self.assertIsNotNone(session.process)
                 session.process.terminate()
@@ -566,22 +638,39 @@ def _read_json_url(url: str) -> object:
         return json.loads(response.read().decode("utf-8"))
 
 
-def _read_sse_event(url: str) -> dict[str, object]:
-    with urllib.request.urlopen(url, timeout=5) as response:
-        event: dict[str, object] = {}
-        data = ""
-        while True:
-            line = response.readline().decode("utf-8").strip()
-            if line == "":
-                break
-            if line.startswith("id: "):
-                event["id"] = line[4:]
-            elif line.startswith("event: "):
-                event["event"] = line[7:]
-            elif line.startswith("data: "):
-                data = line[6:]
-        event["data"] = json.loads(data)
-        return event
+def _post_event(url: str, payload: dict[str, object]) -> dict[str, object]:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _read_sse_event(url: str, *, last_event_id: str | None = None) -> dict[str, object]:
+    headers = {"Last-Event-ID": last_event_id} if last_event_id is not None else {}
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return _read_sse_response(response)
+
+
+def _read_sse_response(response: object) -> dict[str, object]:
+    event: dict[str, object] = {}
+    data = ""
+    while True:
+        line = response.readline().decode("utf-8").strip()  # type: ignore[attr-defined]
+        if line == "":
+            break
+        if line.startswith("id: "):
+            event["id"] = line[4:]
+        elif line.startswith("event: "):
+            event["event"] = line[7:]
+        elif line.startswith("data: "):
+            data = line[6:]
+    event["data"] = json.loads(data)
+    return event
 
 
 if __name__ == "__main__":

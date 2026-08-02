@@ -537,7 +537,7 @@ _COMMAND_SPECS: tuple[_CommandSpec, ...] = (
     ),
     _CommandSpec(
         "notify-update",
-        "Notify the preview server that the document has been updated.",
+        "Check the index.html revision and notify the browser only when it changed.",
         (
             _CommandArg("--root", required=True),
             _CommandArg("--url"),

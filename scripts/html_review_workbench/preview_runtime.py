@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import errno
+import hmac
 import json
 import re
+import signal
 import sys
 import threading
 import time
+from http.cookies import CookieError, SimpleCookie
 from functools import partial
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from scripts.html_review_workbench.comment_store import CommentStore, CommentStoreError
 from scripts.html_review_workbench.common import pid_is_alive
@@ -44,17 +47,28 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
                 return 0.0
             return time.monotonic() - cls._last_activity
 
-    def __init__(self, *args: object, root: Path, event_bus: EventBus, **kwargs: object) -> None:
+    def __init__(
+        self,
+        *args: object,
+        root: Path,
+        event_bus: EventBus,
+        auth_token: str | None = None,
+        **kwargs: object,
+    ) -> None:
         self.root = root.resolve()
         self.store = CommentStore(self.root)
         self.event_bus = event_bus
+        self.auth_token = auth_token
         super().__init__(*args, directory=str(self.root), **kwargs)
 
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
         super().end_headers()
 
     def do_GET(self) -> None:
+        if not self._authorize_request(allow_query_token=True):
+            return
         self.touch_activity()
         path = self._path()
         if path == self.comments_route:
@@ -65,7 +79,15 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
             return
         super().do_GET()
 
+    def do_HEAD(self) -> None:
+        if not self._authorize_request(allow_query_token=True):
+            return
+        self.touch_activity()
+        super().do_HEAD()
+
     def do_PUT(self) -> None:
+        if not self._authorize_request():
+            return
         self.touch_activity()
         if self._path() == self.checklist_route:
             self._handle_checklist_put()
@@ -87,6 +109,8 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
         self._send_json({"ok": True, "path": "annotations/comments.json"})
 
     def do_POST(self) -> None:
+        if not self._authorize_request():
+            return
         self.touch_activity()
         if self._path() != self.events_route:
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -100,6 +124,109 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
         data = {k: v for k, v in body.items() if k != "type"}
         self.event_bus.publish(event_type, data)
         self._send_json({"ok": True, "event_type": event_type})
+
+    def do_OPTIONS(self) -> None:
+        self._handle_unsupported_authenticated_method()
+
+    def do_DELETE(self) -> None:
+        self._handle_unsupported_authenticated_method()
+
+    def do_PATCH(self) -> None:
+        self._handle_unsupported_authenticated_method()
+
+    def do_TRACE(self) -> None:
+        self._handle_unsupported_authenticated_method()
+
+    def do_CONNECT(self) -> None:
+        self._handle_unsupported_authenticated_method()
+
+    def _handle_unsupported_authenticated_method(self) -> None:
+        if not self._authorize_request():
+            return
+        self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+
+    def _authorize_request(self, *, allow_query_token: bool = False) -> bool:
+        if self.auth_token is None:
+            return True
+
+        from scripts.html_review_workbench.preview_server import (
+            LAN_TOKEN_HEADER_NAME,
+            LAN_TOKEN_QUERY_NAME,
+        )
+
+        parsed = urlparse(self.path)
+        query_items = parse_qsl(parsed.query, keep_blank_values=True)
+        query_tokens = [value for key, value in query_items if key == LAN_TOKEN_QUERY_NAME]
+        if query_tokens:
+            if allow_query_token and len(query_tokens) == 1 and self._token_matches(query_tokens[0]):
+                clean_query = urlencode(
+                    [(key, value) for key, value in query_items if key != LAN_TOKEN_QUERY_NAME]
+                )
+                clean_path = urlunparse(("", "", parsed.path, parsed.params, clean_query, parsed.fragment))
+                self.send_response(HTTPStatus.SEE_OTHER)
+                self.send_header("Location", clean_path or "/")
+                self.send_header(
+                    "Set-Cookie",
+                    f"{LAN_TOKEN_QUERY_NAME}={self.auth_token}; Path=/; HttpOnly; SameSite=Strict",
+                )
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return False
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+
+        header_token = self.headers.get(LAN_TOKEN_HEADER_NAME, "")
+        if self._token_matches(header_token):
+            return True
+
+        cookie_token = ""
+        raw_cookie = self.headers.get("Cookie", "")
+        if raw_cookie:
+            try:
+                cookie = SimpleCookie()
+                cookie.load(raw_cookie)
+                morsel = cookie.get(LAN_TOKEN_QUERY_NAME)
+                if morsel is not None:
+                    cookie_token = morsel.value
+            except CookieError:
+                cookie_token = ""
+        if self._token_matches(cookie_token):
+            return True
+
+        self.send_response(HTTPStatus.NOT_FOUND)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return False
+
+    def _token_matches(self, candidate: str) -> bool:
+        return bool(candidate) and self.auth_token is not None and hmac.compare_digest(
+            candidate,
+            self.auth_token,
+        )
+
+    def send_head(self):  # type: ignore[no-untyped-def]
+        """root外を指すsymlinkの静的配信を拒否する。"""
+        target = Path(super().translate_path(self.path)).resolve()
+        if target.is_dir():
+            for index_name in ("index.html", "index.htm"):
+                index_target = target / index_name
+                if index_target.exists():
+                    target = index_target.resolve()
+                    break
+        try:
+            target.relative_to(self.root)
+        except ValueError:
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return None
+        return super().send_head()
+
+    def log_message(self, format: str, *args: object) -> None:
+        """query tokenを含み得るアクセスログを通常出力へ残さない。"""
+        return
 
     def _handle_checklist_put(self) -> None:
         """作業チェックリストの状態を保存する。
@@ -201,24 +328,52 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
 
 def serve(
     root: Path,
-    bind: str,
+    bind: str | tuple[str, ...],
     port: int,
     owner_pid: int | None = None,
     idle_timeout: float = DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS,
     owner_grace: float = 300.0,
+    auth_token_file: Path | None = None,
 ) -> None:
     from scripts.html_review_workbench.preview_server import PreviewConfigurationError, _validate_bind
 
-    bind = _validate_bind(bind)
+    raw_binds = (bind,) if isinstance(bind, str) else bind
+    binds: list[str] = []
+    for candidate in raw_binds:
+        validated = _validate_bind(candidate)
+        if validated not in binds:
+            binds.append(validated)
+    if not binds:
+        raise PreviewConfigurationError("preview server requires at least one bind address")
     root = root.resolve()
     if not root.is_dir():
         raise PreviewConfigurationError("preview root does not exist")
-    handler_class = ReviewPreviewHandler
-    event_bus = EventBus()
-    handler = partial(handler_class, root=root, event_bus=event_bus)
     try:
-        server = ThreadingHTTPServer((bind, port), handler)
+        auth_token = _read_auth_token(auth_token_file)
+    except RuntimeError:
+        _write_startup_signal({"ready": False, "error_code": "auth_failed"})
+        _remove_auth_token_file(auth_token_file)
+        raise
+    handler_class = type(
+        f"SessionReviewPreviewHandler_{id(root)}_{time.monotonic_ns()}",
+        (ReviewPreviewHandler,),
+        {"_last_activity": 0.0, "_lock": threading.Lock()},
+    )
+    event_bus = EventBus()
+    handler = partial(handler_class, root=root, event_bus=event_bus, auth_token=auth_token)
+    servers: list[ThreadingHTTPServer] = []
+    try:
+        actual_port = port
+        for index, listen_address in enumerate(binds):
+            listen_port = actual_port if index else port
+            server = ThreadingHTTPServer((listen_address, listen_port), handler)
+            server.daemon_threads = True
+            servers.append(server)
+            if index == 0:
+                actual_port = int(server.server_address[1])
     except OSError as exc:
+        for opened_server in servers:
+            opened_server.server_close()
         error_code = (
             "bind_not_permitted"
             if isinstance(exc, PermissionError)
@@ -226,24 +381,99 @@ def serve(
             else "bind_failed"
         )
         _write_startup_signal({"ready": False, "error_code": error_code})
+        _remove_auth_token_file(auth_token_file)
         raise
-    with server:
-        server.event_bus = event_bus
-        actual_port = server.server_address[1]
+    group = _PreviewServerGroup(servers)
+    previous_signal_handlers: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        for signal_number in (signal.SIGTERM, signal.SIGINT):
+            previous_signal_handlers[signal_number] = signal.getsignal(signal_number)
+            signal.signal(signal_number, lambda *_args: group.shutdown(wait=False))
+    try:
+        for server in servers:
+            server.event_bus = event_bus
         _write_startup_signal({"ready": True, "port": actual_port})
         if idle_timeout > 0:
             handler_class.touch_activity()
-            _start_idle_watchdog(server, handler_class, idle_timeout)
+            _start_idle_watchdog(group, handler_class, idle_timeout)
         if owner_pid and owner_pid > 1:
             _start_owner_watchdog(
-                server,
+                group,
                 owner_pid,
                 handler_class,
                 grace_seconds=owner_grace,
                 idle_timeout=idle_timeout,
             )
         _start_comments_file_watcher(root, event_bus)
-        server.serve_forever()
+        for index, server in enumerate(servers[1:], start=1):
+            threading.Thread(
+                target=server.serve_forever,
+                name=f"preview-listener-{index}",
+                daemon=True,
+            ).start()
+        servers[0].serve_forever()
+    finally:
+        group.shutdown()
+        group.server_close()
+        _remove_auth_token_file(auth_token_file)
+        for signal_number, previous_handler in previous_signal_handlers.items():
+            signal.signal(signal_number, previous_handler)
+
+
+class _PreviewServerGroup:
+    """複数listenerを単一sessionとして停止する。"""
+
+    def __init__(self, servers: list[ThreadingHTTPServer]) -> None:
+        self.servers = servers
+        self._shutdown_started = False
+        self._shutdown_threads: list[threading.Thread] = []
+        self._lock = threading.Lock()
+
+    def shutdown(self, *, wait: bool = True) -> None:
+        start_threads = False
+        with self._lock:
+            if not self._shutdown_started:
+                self._shutdown_started = True
+                self._shutdown_threads = [
+                    threading.Thread(target=server.shutdown, daemon=True)
+                    for server in self.servers
+                ]
+                start_threads = True
+            threads = tuple(self._shutdown_threads)
+        if start_threads:
+            for thread in threads:
+                thread.start()
+        if wait:
+            for thread in threads:
+                if thread is not threading.current_thread():
+                    thread.join(timeout=5)
+
+    def server_close(self) -> None:
+        for server in self.servers:
+            server.server_close()
+
+
+def _read_auth_token(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    try:
+        if path.stat().st_mode & 0o777 != 0o600:
+            raise OSError("preview auth token file permissions are invalid")
+        token = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError("preview authentication could not be initialized") from exc
+    if not token:
+        raise RuntimeError("preview authentication could not be initialized")
+    return token
+
+
+def _remove_auth_token_file(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def _write_startup_signal(payload: dict[str, object]) -> None:

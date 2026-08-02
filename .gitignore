@@ -33,5 +33,6 @@ __pycache__/
 output/
 tmp/
 test-results/
+docs/evidence/
 .codegraph/
 docs/goals/*/.goalbuddy-board/

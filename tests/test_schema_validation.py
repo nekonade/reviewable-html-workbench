@@ -51,6 +51,69 @@ class SchemaValidationTest(unittest.TestCase):
 
         self.assertIn("$.bind", {error.path for error in errors})
 
+    def test_lan_preview_manifest_matches_schema_without_credentials(self) -> None:
+        schema = _read_json(ROOT / "schemas/preview-session.schema.json")
+        fixture = _read_json(ROOT / "tests/fixtures/minimal_preview_session.json")
+        fixture.update(
+            {
+                "mode": "lan",
+                "bind": "192.168.13.130",
+                "url": "http://192.168.13.130:43821/index.html",
+                "binds": ["192.168.13.130", "192.168.13.131"],
+                "share_urls": [
+                    "http://192.168.13.130:43821/index.html",
+                    "http://192.168.13.131:43821/index.html",
+                ],
+                "idle_timeout": 86400,
+            }
+        )
+
+        errors = validate(fixture, schema)
+
+        self.assertEqual(errors, [])
+        serialized = json.dumps(fixture)
+        self.assertNotIn("rhw_access_token", serialized)
+
+    def test_lan_preview_manifest_requires_multi_bind_fields(self) -> None:
+        schema = _read_json(ROOT / "schemas/preview-session.schema.json")
+        fixture = _read_json(ROOT / "tests/fixtures/minimal_preview_session.json")
+        fixture["mode"] = "lan"
+        fixture["bind"] = "192.168.13.130"
+        fixture["url"] = "http://192.168.13.130:43821/index.html"
+
+        errors = validate(fixture, schema)
+
+        paths = {error.path for error in errors}
+        self.assertIn("$.binds", paths)
+        self.assertIn("$.share_urls", paths)
+
+    def test_non_lan_manifest_rejects_lan_only_fields(self) -> None:
+        schema = _read_json(ROOT / "schemas/preview-session.schema.json")
+        fixture = _read_json(ROOT / "tests/fixtures/minimal_preview_session.json")
+        fixture["binds"] = ["127.0.0.1"]
+        fixture["share_urls"] = ["http://127.0.0.1:43821/index.html"]
+
+        errors = validate(fixture, schema)
+
+        self.assertTrue(errors)
+
+    def test_lan_manifest_rejects_tokenized_share_url(self) -> None:
+        schema = _read_json(ROOT / "schemas/preview-session.schema.json")
+        fixture = _read_json(ROOT / "tests/fixtures/minimal_preview_session.json")
+        fixture.update(
+            {
+                "mode": "lan",
+                "bind": "192.168.13.130",
+                "url": "http://192.168.13.130:43821/index.html",
+                "binds": ["192.168.13.130"],
+                "share_urls": ["http://192.168.13.130:43821/index.html?rhw_access_token=secret"],
+            }
+        )
+
+        errors = validate(fixture, schema)
+
+        self.assertIn("$.share_urls[0]", {error.path for error in errors})
+
     def test_diagram_block_can_request_generated_image(self) -> None:
         schema = _read_json(ROOT / "schemas/document-model.schema.json")
         fixture = _read_json(ROOT / "tests/fixtures/minimal_document_model.json")

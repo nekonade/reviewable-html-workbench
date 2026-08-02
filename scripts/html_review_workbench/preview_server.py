@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import argparse
 import os
+import secrets
+import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 from dataclasses import dataclass
@@ -15,7 +18,11 @@ from pathlib import Path
 from typing import Callable, Literal
 
 from scripts.html_review_workbench.common import now_iso, pid_is_alive, write_json
-from scripts.html_review_workbench.preview_host_resolve import detect_tailscale_ipv4
+from scripts.html_review_workbench.preview_host_resolve import (
+    detect_lan_ipv4s,
+    detect_tailscale_ipv4,
+    is_rfc1918_lan_ipv4,
+)
 from scripts.html_review_workbench.preview_runtime import (
     ReviewPreviewHandler,
     _content_length,
@@ -27,9 +34,12 @@ from scripts.html_review_workbench.preview_runtime import (
 )
 
 
-PreviewMode = Literal["auto", "tailscale", "local"]
-ResolvedMode = Literal["tailscale", "local"]
+PreviewMode = Literal["auto", "tailscale", "local", "lan"]
+ResolvedMode = Literal["tailscale", "local", "lan"]
 DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
+LAN_TOKEN_QUERY_NAME = "rhw_access_token"
+LAN_TOKEN_HEADER_NAME = "X-Review-Token"
+SESSION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 class PreviewConfigurationError(ValueError):
@@ -57,10 +67,13 @@ class PreviewSession:
     manifest: str
     stop_command: str
     idle_timeout: float
+    binds: tuple[str, ...]
+    share_urls: tuple[str, ...]
+    auth_token_path: str | None
     process: subprocess.Popen[bytes] | None
 
     def to_payload(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema_version": self.schema_version,
             "session_id": self.session_id,
             "root": self.root,
@@ -77,11 +90,18 @@ class PreviewSession:
             "stop_command": self.stop_command,
             "idle_timeout": self.idle_timeout,
         }
+        if self.mode == "lan":
+            payload["binds"] = list(self.binds)
+            payload["share_urls"] = list(self.share_urls)
+        return payload
 
     def manifest_payload(self) -> dict[str, object]:
         payload = self.to_payload()
         payload.pop("manifest")
         payload.pop("stop_command")
+        if self.mode == "lan":
+            payload["url"] = _clean_url(self.url)
+            payload["share_urls"] = [_clean_url(url) for url in self.share_urls]
         return payload
 
 
@@ -138,6 +158,7 @@ def _wait_for_ready_signal(
                     "preview server failed before becoming ready: bind_not_permitted"
                 ),
                 "bind_failed": "preview server failed before becoming ready: bind_failed",
+                "auth_failed": "preview server failed before becoming ready: auth_failed",
             }
             if isinstance(error_code, str) and error_code in messages:
                 raise PreviewConfigurationError(
@@ -190,10 +211,16 @@ def start_preview(
     if not root.is_dir():
         raise PreviewConfigurationError("preview root does not exist")
 
-    bind, resolved_mode = resolve_bind(mode)
+    binds, resolved_mode = resolve_binds(mode)
+    bind = binds[0]
     session_id = uuid.uuid4().hex
     owner_session = owner_session or current_owner_session() or "unknown"
     created_at = now_iso()
+
+    auth_token_path: Path | None = None
+    auth_token: str | None = None
+    if resolved_mode == "lan":
+        auth_token_path, auth_token = _create_lan_auth_token(session_id)
 
     command = [
         sys.executable,
@@ -201,8 +228,6 @@ def start_preview(
         "scripts.html_review_workbench.preview_server",
         "--serve",
         str(port),
-        "--bind",
-        bind,
         "--owner-session",
         owner_session,
         "--idle-timeout",
@@ -210,23 +235,41 @@ def start_preview(
         "--owner-grace",
         str(owner_grace),
     ]
+    for listen_address in binds:
+        command.extend(["--bind", listen_address])
+    if auth_token_path is not None:
+        command.extend(["--auth-token-file", str(auth_token_path)])
     if owner_pid:
         command.extend(["--owner-pid", str(owner_pid)])
     command.append(str(root))
 
-    process = subprocess.Popen(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        _remove_auth_token(auth_token_path)
+        raise PreviewConfigurationError(
+            "preview server failed before becoming ready"
+        ) from exc
     try:
         port = _wait_for_ready_signal(process)
     except Exception:
         _terminate_preview_process(process)
+        _remove_auth_token(auth_token_path)
         raise
-    url = f"http://{bind}:{port}/index.html"
+    base_urls = tuple(f"http://{listen_address}:{port}/index.html" for listen_address in binds)
+    share_urls = base_urls
+    if auth_token is not None:
+        share_urls = tuple(
+            f"{base_url}?{LAN_TOKEN_QUERY_NAME}={auth_token}"
+            for base_url in base_urls
+        )
+    url = share_urls[0]
     manifest_path = root / "annotations" / f"preview-session-{session_id}.json"
     session = PreviewSession(
         schema_version="1.0",
@@ -244,6 +287,9 @@ def start_preview(
         manifest=str(manifest_path),
         stop_command=f"bin/kill-review-preview.sh {process.pid}",
         idle_timeout=idle_timeout,
+        binds=binds,
+        share_urls=share_urls,
+        auth_token_path=str(auth_token_path) if auth_token_path is not None else None,
         process=process,
     )
     write_session_manifest(manifest_path, session)
@@ -293,6 +339,33 @@ def resolve_bind(
     raise PreviewConfigurationError(f"unsupported preview mode: {mode}")
 
 
+def resolve_binds(
+    mode: PreviewMode,
+    tailscale_ip_getter: Callable[[], str | None] | None = None,
+    lan_ip_getter: Callable[[], tuple[str, ...]] | None = None,
+) -> tuple[tuple[str, ...], ResolvedMode]:
+    """モードを安全な個別bind一覧へ解決する。"""
+
+    if mode != "lan":
+        bind, resolved_mode = resolve_bind(mode, tailscale_ip_getter)
+        return (bind,), resolved_mode
+    if lan_ip_getter is None:
+        lan_ip_getter = detect_lan_ipv4s
+    binds: list[str] = []
+    for candidate in lan_ip_getter():
+        if not is_rfc1918_lan_ipv4(candidate):
+            continue
+        validated = _validate_bind(candidate)
+        if validated not in binds:
+            binds.append(validated)
+    if not binds:
+        raise PreviewConfigurationError(
+            "lan mode requested but no private LAN IPv4 was detected",
+            error_code="lan_not_available",
+        )
+    return tuple(binds), "lan"
+
+
 def write_session_manifest(path: Path, session: PreviewSession) -> None:
     write_json(path, session.manifest_payload(), ensure_parent=True)
 
@@ -305,6 +378,67 @@ def _validate_bind(bind: str) -> str:
     except OSError as exc:
         raise PreviewConfigurationError("invalid IPv4 bind address") from exc
     return bind
+
+
+def _token_sidecar_path(session_id: str) -> Path:
+    if SESSION_ID_RE.fullmatch(session_id) is None:
+        raise ValueError("invalid preview session identifier")
+    auth_directory = (Path(tempfile.gettempdir()) / "reviewable-html-workbench-auth").resolve()
+    path = (auth_directory / f"{session_id}.token").resolve()
+    if path.parent != auth_directory:
+        raise ValueError("invalid preview session identifier")
+    return path
+
+
+def _create_lan_auth_token(session_id: str) -> tuple[Path, str]:
+    token = secrets.token_urlsafe(32)
+    path = _token_sidecar_path(session_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(descriptor, token.encode("ascii"))
+    finally:
+        os.close(descriptor)
+    return path, token
+
+
+def _remove_auth_token(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def read_session_auth_token(root: Path, manifest: dict[str, object]) -> str | None:
+    """LAN sessionの0600 sidecarからtokenを読み込む。"""
+
+    if manifest.get("mode") != "lan":
+        return None
+    manifest_root = manifest.get("root")
+    if not isinstance(manifest_root, str) or Path(manifest_root).resolve() != root.resolve():
+        return None
+    session_id = manifest.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    try:
+        path = _token_sidecar_path(session_id)
+    except ValueError:
+        return None
+    try:
+        mode = path.stat().st_mode & 0o777
+        if mode != 0o600:
+            return None
+        token = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    return token or None
+
+
+def _clean_url(url: str) -> str:
+    return url.partition("?")[0]
 
 
 def find_active_session(root: Path) -> dict[str, object] | None:
@@ -331,7 +465,8 @@ def find_active_session(root: Path) -> dict[str, object] | None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="preview_server")
     parser.add_argument("--serve", type=int, metavar="PORT")
-    parser.add_argument("--bind", default="127.0.0.1")
+    parser.add_argument("--bind", action="append", dest="binds")
+    parser.add_argument("--auth-token-file")
     parser.add_argument("--owner-session", default="unknown")
     parser.add_argument("--owner-pid", type=int)
     parser.add_argument("--idle-timeout", type=float, default=DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS)
@@ -347,11 +482,12 @@ def main() -> int:
         parser.error("--serve PORT and root are required")
     serve(
         Path(args.root),
-        args.bind,
+        tuple(args.binds or ("127.0.0.1",)),
         args.serve,
         owner_pid=args.owner_pid,
         idle_timeout=args.idle_timeout,
         owner_grace=args.owner_grace,
+        auth_token_file=Path(args.auth_token_file) if args.auth_token_file else None,
     )
     return 0
 

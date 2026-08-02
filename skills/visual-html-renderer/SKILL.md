@@ -2,7 +2,7 @@
 name: visual-html-renderer
 description: |
   HTMLを最終成果物として生成・検証・プレビューしたい時に使う共通レンダラー。Use this shared renderer when the user wants content turned into a final, validated, previewable HTML artifact. 現行rendererの表現能力を前提にagentが文書モデルを直接設計し、表・リスト・コード・注記・図・生成画像を選んだHTML bundleとセッション限定のプレビューURLを提示する。Triggers: html出力して, HTMLにして, HTMLで出して, この内容をHTMLで出して, HTMLでプレビューして, HTMLレンダラー, HTML出力を共通化, 図示つきHTML, visual HTML renderer, render this as HTML, turn this into HTML, create an HTML preview, generate a visual HTML report, make this a reviewable HTML document, diagrammed HTML report。使用しない場面: Plan Mode 中の計画確認プレビュー、設計内容そのものの作成、Notion投稿だけ、既存HTMLの軽微な見た目修正だけ。Do not use for: Plan Mode proposal previews, creating the design content itself, Notion-only publishing, or minor visual tweaks to existing HTML.
-argument-hint: "[document-model.json] [--output output/<date>_<slug>] [--preview auto|tailscale|local|off]"
+argument-hint: "[document-model.json] [--output output/<date>_<slug>] [--preview auto|tailscale|local|lan|off]"
 strict_procedure: true
 ---
 
@@ -487,6 +487,28 @@ HTML_REVIEW_WORKBENCH_TAILSCALE_IP=<tailscale-ip> \
 `preview` が `error_code: bind_not_permitted` を返した場合は、実行環境が待受socketを禁止している。同じ `preview --mode auto` コマンドだけを、承認済みのsandbox外実行として再試行する。`0.0.0.0`、独自server、静的HTMLへの切替は行わない。
 <!-- END SHARED: tailscale-sandbox-fallback -->
 
+<!-- BEGIN SHARED: lan-preview -->
+スマホなど同一LAN上の別端末からの閲覧をユーザーが明示した場合だけ、`--mode lan` を使う。
+
+```bash
+python3 -m scripts.html_review_workbench.cli preview \
+  --root <output-dir> \
+  --mode lan
+```
+
+返却JSONの `share_urls` をユーザーへ渡す。各URLは初回だけtoken付きで、ブラウザは認証cookie設定後にtokenなしURLへ移動する。`auto` をLAN公開へ変更せず、`0.0.0.0` や任意の手入力IPを使わない。信頼できる私設LAN専用であり、ゲストWi-Fiや不特定端末が参加するネットワークでは起動しない。HTTPでありHTTPSではないことを伝える。`bind_not_permitted` の場合だけ、同じ `preview --mode lan` コマンドを承認済みのsandbox外実行として1回再試行する。`auto` へ切り替えない。LAN IPが無い、`bind_failed`、またはいずれかの個別bindに失敗した場合は部分公開せず停止する。
+
+Use `--mode lan` only when the user explicitly asks to review from a phone or another device on the same LAN.
+
+```bash
+python3 -m scripts.html_review_workbench.cli preview \
+  --root <output-dir> \
+  --mode lan
+```
+
+Return the `share_urls` from the CLI JSON. Each URL contains a token only for the first request; the browser receives an authentication cookie and is redirected to a clean URL. Do not make `auto` publish to the LAN, and do not use `0.0.0.0` or a manually supplied address. Use LAN mode only on a trusted private network, never guest Wi-Fi or a network with untrusted devices, and tell the user that it is HTTP rather than HTTPS. For `bind_not_permitted` only, retry the same `preview --mode lan` command once in an approved environment outside the sandbox; do not switch to `auto`. If no LAN address is available, the error is `bind_failed`, or any individual bind fails, stop instead of exposing a partial listener set.
+<!-- END SHARED: lan-preview -->
+
 長寿命の所有プロセスが明確に分かる場合だけ `--owner-pid <pid>` を使ってよい。一回限りの shell の `$$` や `$PPID` は短命プロセスを指すため使わない。
 
 ユーザーが明示的にプレビュー不要と言った場合、または自動テスト・fixture検証で副作用を抑える場合だけ `--mode off` を使う。ユーザー向け成果物では `--mode off` を既定にしない。
@@ -513,6 +535,7 @@ When `preview` returns `status: running`, include the `url` in the final respons
 - `validate` が `status: ok` を返している。
 - preview 有効時は提示URL、bind先、PID、停止方法をユーザーへ伝える。
 - preview は `0.0.0.0` にbindしていない。
+- LAN共有時は `share_urls` を提示し、信頼できる同一私設LANであることを確認している。
 
 ## 実シナリオ検証
 
@@ -546,6 +569,7 @@ Final responses must include: HTML design choices, generated `index.html` and `r
 - 図示は入力された構造を補助する目的に限定する。
 - ブラウザを自動で開かない。URL提示までを責務とする。
 - Preview Runtime は `0.0.0.0` にbindしない。
+- `--mode lan` はユーザーが同一LAN端末からの閲覧を明示した場合だけ使う。`auto` から暗黙にLAN公開しない。
 - 外部サービスへ投稿・アップロードする場合は別途承認ゲートを通す。
 
 ## Guards

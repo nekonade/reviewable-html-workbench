@@ -39,7 +39,7 @@ The plugin includes three skills. `visual-html-renderer` creates reviewable visu
 - **Publish & Download**: switch to a clean reading view with no review UI, then download a single self-contained HTML file with all CSS and images embedded. The exported file auto-detects OS light/dark theme.
 - **Document Model**: schema-driven document input for predictable HTML generation.
 - **HTML Rendering**: produces `index.html`, copied assets, and `renderer-manifest.json`.
-- **Preview Server with Tailscale**: starts a session-scoped preview server, preferring Tailscale IPv4 and falling back to `127.0.0.1`; `0.0.0.0` bind is rejected.
+- **Private Preview Sharing**: `auto` prefers Tailscale and falls back to `127.0.0.1`; explicit `lan` mode shares with phones on the same trusted private LAN using per-session token authentication. `0.0.0.0` bind is rejected.
 - **Dark/Light Theme**: UI support for theme switching in rendered review documents.
 - **Diagram + Image Support**: stores Mermaid sources, renders fallback diagrams, and attaches generated image assets to document model blocks.
 
@@ -137,6 +137,8 @@ The agent creates the document, validates it, starts a session-scoped preview, a
 
 Open the preview URL. Select text or images, add comments where the issue appears, and keep the review context inside the document instead of scattering it across chat messages.
 
+To review from a phone on the same trusted private Wi-Fi/LAN, ask the agent for a LAN preview. The agent runs `preview --mode lan` and returns one or more tokenized `share_urls`. Open one of those URLs once; the server stores an `HttpOnly` session cookie and immediately removes the token from the address bar. LAN mode listens only on detected active RFC1918 addresses, never `0.0.0.0`. Do not use it on guest or otherwise untrusted networks; this local connection is HTTP, not HTTPS.
+
 ### 3. Let the agent answer comments
 
 When comments are added, the agent can read them, classify what needs action or clarification, and then write substantive replies into the same browser threads with `add-reply`. You can read the agent reply beside the original selected text.
@@ -202,6 +204,8 @@ The workbench is schema-driven:
 - `schemas/preview-session.schema.json`
 
 These schemas define the rendered document model, persisted review comments, and preview session metadata.
+
+`preview --mode auto` keeps the existing Tailscale/localhost behavior. Use `preview --mode lan` only for an explicit same-LAN device sharing request. LAN output includes `binds` and tokenized `share_urls`; the persisted session manifest contains only clean, token-free base URLs. If a sandbox returns `bind_not_permitted`, retry the same LAN command in an approved socket-capable environment rather than switching to `auto`.
 
 ## Development
 
@@ -304,6 +308,8 @@ HTMLでプレビューして
 ### 2. ブラウザでレビューする
 
 agent が返した preview URL をブラウザで開きます。本文や画像を選択して、修正してほしい箇所にコメントします。チャットではなく HTML 上にコメントを残すことで、指摘箇所と文脈が失われません。
+
+同じ信頼できるWi-Fi／有線LAN上のスマホから確認したい場合は「スマホから見られるLANプレビューにして」と依頼します。agentは `preview --mode lan` を明示的に使い、`share_urls` を返します。URLを最初に開くと認証cookieを設定して、アドレスバーからtokenを除去します。待受先は検出したRFC1918の個別IPだけで、`0.0.0.0` は使いません。HTTP通信なので、ゲストWi-Fiや不特定端末が参加するネットワークでは使用しないでください。
 
 ### 3. コメントを agent に確認・返信させる
 

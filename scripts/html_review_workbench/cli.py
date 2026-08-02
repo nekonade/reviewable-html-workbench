@@ -11,6 +11,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 from scripts.html_review_workbench.comment_store import CommentStore, CommentStoreError
 from scripts.html_review_workbench.image_assets import ImageAssetError, attach_image_to_model
@@ -56,6 +57,84 @@ def active_session_base_url(root: Path) -> str | None:
     if not isinstance(bind, str) or not isinstance(port, int):
         return None
     return f"http://{bind}:{port}"
+
+
+def active_session_transport(
+    root: Path,
+    requested_url: str | None = None,
+) -> tuple[str, str | None] | None:
+    """active sessionの接続先と、同一LAN sessionに限った認証tokenを返す。"""
+
+    from scripts.html_review_workbench.preview_server import (
+        SESSION_ID_RE,
+        find_active_session,
+        read_session_auth_token,
+    )
+    from scripts.html_review_workbench.preview_host_resolve import is_rfc1918_lan_ipv4
+
+    resolved_root = root.resolve()
+    session = find_active_session(resolved_root)
+    if session is None:
+        return (requested_url, None) if requested_url else None
+    bind = session.get("bind")
+    port = session.get("port")
+    if (
+        not isinstance(bind, str)
+        or isinstance(port, bool)
+        or not isinstance(port, int)
+        or not 1 <= port <= 65535
+    ):
+        return None
+    base_url = f"http://{bind}:{port}"
+    if session.get("mode") != "lan":
+        return requested_url or base_url, None
+
+    binds_value = session.get("binds")
+    session_id = session.get("session_id")
+    if (
+        not isinstance(binds_value, list)
+        or not binds_value
+        or not isinstance(session_id, str)
+        or SESSION_ID_RE.fullmatch(session_id) is None
+        or any(not isinstance(candidate, str) for candidate in binds_value)
+        or len(set(binds_value)) != len(binds_value)
+        or any(not is_rfc1918_lan_ipv4(candidate) for candidate in binds_value)
+        or bind not in binds_value
+        or not is_rfc1918_lan_ipv4(bind)
+    ):
+        raise PreviewConfigurationError(
+            "active LAN preview session metadata is invalid",
+            error_code="preview_session_invalid",
+        )
+    allowed_binds = set(binds_value)
+    target_url = requested_url or base_url
+    try:
+        parsed = urlparse(target_url)
+        target_host = parsed.hostname
+        target_port = parsed.port or (80 if parsed.scheme == "http" else None)
+    except ValueError:
+        raise PreviewConfigurationError(
+            "requested URL does not match the active LAN preview session",
+            error_code="preview_url_not_allowed",
+        ) from None
+    if (
+        parsed.scheme != "http"
+        or parsed.username is not None
+        or parsed.password is not None
+        or target_host not in allowed_binds
+        or target_port != port
+    ):
+        raise PreviewConfigurationError(
+            "requested URL does not match the active LAN preview session",
+            error_code="preview_url_not_allowed",
+        )
+    token = read_session_auth_token(resolved_root, session)
+    if token is None:
+        raise PreviewConfigurationError(
+            "LAN preview credentials are unavailable",
+            error_code="preview_auth_unavailable",
+        )
+    return target_url, token
 
 
 def build_model(args: argparse.Namespace) -> int:
@@ -239,14 +318,19 @@ def _publish_comment_updated(root: Path, thread_id: str) -> None:
     """Notify an active preview session that comments changed."""
     from scripts.html_review_workbench.watch_comments import post_event
 
-    url = active_session_base_url(root)
-    if url is None:
+    try:
+        transport = active_session_transport(root)
+    except PreviewConfigurationError:
         return
+    if transport is None:
+        return
+    url, auth_token = transport
     try:
         post_event(
             url,
             "comment_updated",
             {"source": "agent", "thread_id": thread_id},
+            auth_token=auth_token,
         )
     except (ConnectionRefusedError, ConnectionResetError, OSError, ValueError, json.JSONDecodeError):
         return
@@ -265,25 +349,29 @@ def check_gates(args: argparse.Namespace) -> int:
 def watch_comments(args: argparse.Namespace) -> int:
     from scripts.html_review_workbench.watch_comments import run_watch
     root = Path(args.root).resolve()
-    url = args.url
-    if not url:
-        url = active_session_base_url(root)
-        if url is None:
-            print(json.dumps({"status": "failed", "error": "no active preview session found"}, ensure_ascii=False))
-            return 2
-    return run_watch(url, root=root)
+    try:
+        transport = active_session_transport(root, args.url)
+    except PreviewConfigurationError as exc:
+        return _fail(exc)
+    if transport is None:
+        print(json.dumps({"status": "failed", "error": "no active preview session found"}, ensure_ascii=False))
+        return 2
+    url, auth_token = transport
+    return run_watch(url, root=root, auth_token=auth_token)
 
 
 def notify_update(args: argparse.Namespace) -> int:
     from scripts.html_review_workbench.watch_comments import send_notify
     root = Path(args.root).resolve()
-    url = args.url
-    if not url:
-        url = active_session_base_url(root)
-        if url is None:
-            print(json.dumps({"status": "failed", "error": "no active preview session found"}, ensure_ascii=False))
+    try:
+        transport = active_session_transport(root, args.url)
+    except PreviewConfigurationError as exc:
+        return _fail(exc)
+    if transport is None:
+        print(json.dumps({"status": "failed", "error": "no active preview session found"}, ensure_ascii=False))
         return 2
-    return send_notify(url, message=args.message)
+    url, auth_token = transport
+    return send_notify(url, message=args.message, auth_token=auth_token)
 
 
 @dataclass(frozen=True)
@@ -359,7 +447,7 @@ _COMMAND_SPECS: tuple[_CommandSpec, ...] = (
         "Start or describe a session-scoped preview runtime.",
         (
             _CommandArg("--root", required=True),
-            _CommandArg("--mode", kwargs={"choices": ["auto", "tailscale", "local", "off"], "default": "auto"}),
+            _CommandArg("--mode", kwargs={"choices": ["auto", "tailscale", "local", "lan", "off"], "default": "auto"}),
             _CommandArg("--owner-session"),
             _CommandArg("--owner-pid", kwargs={"type": int}),
             _CommandArg(

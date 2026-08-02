@@ -20,7 +20,11 @@ def _check_gate_status(root: Path) -> dict[str, object] | None:
     return result.to_payload()
 
 
-def run_watch(server_url: str, root: Path | None = None) -> int:
+def run_watch(
+    server_url: str,
+    root: Path | None = None,
+    auth_token: str | None = None,
+) -> int:
     """Connect to the preview server SSE endpoint and print events to stdout."""
     parsed = urlparse(server_url)
     host = parsed.hostname or "127.0.0.1"
@@ -32,10 +36,15 @@ def run_watch(server_url: str, root: Path | None = None) -> int:
     while True:
         try:
             conn = http.client.HTTPConnection(host, port, timeout=90)
+            headers = {"Accept": "text/event-stream", "Last-Event-ID": last_event_id}
+            if auth_token is not None:
+                from scripts.html_review_workbench.preview_server import LAN_TOKEN_HEADER_NAME
+
+                headers[LAN_TOKEN_HEADER_NAME] = auth_token
             conn.request(
                 "GET",
                 "/events",
-                headers={"Accept": "text/event-stream", "Last-Event-ID": last_event_id},
+                headers=headers,
             )
             resp = conn.getresponse()
             if resp.status != 200:
@@ -91,10 +100,15 @@ def run_watch(server_url: str, root: Path | None = None) -> int:
                 pass
 
 
-def send_notify(server_url: str, message: str = "") -> int:
+def send_notify(server_url: str, message: str = "", auth_token: str | None = None) -> int:
     """POST a document_updated event to the preview server."""
     try:
-        result = post_event(server_url, "document_updated", {"message": message})
+        result = post_event(
+            server_url,
+            "document_updated",
+            {"message": message},
+            auth_token=auth_token,
+        )
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get("ok") else 2
     except (ConnectionRefusedError, ConnectionResetError, OSError) as exc:
@@ -102,7 +116,13 @@ def send_notify(server_url: str, message: str = "") -> int:
         return 2
 
 
-def post_event(server_url: str, event_type: str, data: dict[str, object] | None = None) -> dict[str, object]:
+def post_event(
+    server_url: str,
+    event_type: str,
+    data: dict[str, object] | None = None,
+    *,
+    auth_token: str | None = None,
+) -> dict[str, object]:
     """POST an event payload to the preview server and return the JSON response."""
     parsed = urlparse(server_url)
     host = parsed.hostname or "127.0.0.1"
@@ -115,11 +135,16 @@ def post_event(server_url: str, event_type: str, data: dict[str, object] | None 
     conn: http.client.HTTPConnection | None = None
     try:
         conn = http.client.HTTPConnection(host, port, timeout=10)
+        headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
+        if auth_token is not None:
+            from scripts.html_review_workbench.preview_server import LAN_TOKEN_HEADER_NAME
+
+            headers[LAN_TOKEN_HEADER_NAME] = auth_token
         conn.request(
             "POST",
             "/events",
             body=body,
-            headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+            headers=headers,
         )
         resp = conn.getresponse()
         return json.loads(resp.read().decode("utf-8"))

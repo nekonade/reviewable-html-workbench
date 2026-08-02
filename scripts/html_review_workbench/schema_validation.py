@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any
 
 
@@ -19,6 +20,18 @@ def validate(instance: Any, schema: dict[str, Any]) -> list[ValidationError]:
 
 
 def _validate_value(value: Any, schema: dict[str, Any], path: str, errors: list[ValidationError]) -> None:
+    all_of = schema.get("allOf")
+    if isinstance(all_of, list):
+        for subschema in all_of:
+            if isinstance(subschema, dict):
+                _validate_value(value, subschema, path, errors)
+
+    conditional = schema.get("if")
+    if isinstance(conditional, dict):
+        branch = schema.get("then") if not validate(value, conditional) else schema.get("else")
+        if isinstance(branch, dict):
+            _validate_value(value, branch, path, errors)
+
     negated_schema = schema.get("not")
     if isinstance(negated_schema, dict) and not validate(value, negated_schema):
         errors.append(ValidationError(path, "matched forbidden schema"))
@@ -38,6 +51,9 @@ def _validate_value(value: Any, schema: dict[str, Any], path: str, errors: list[
         min_length = schema.get("minLength")
         if isinstance(min_length, int) and len(value) < min_length:
             errors.append(ValidationError(path, f"expected length >= {min_length}"))
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str) and re.search(pattern, value) is None:
+            errors.append(ValidationError(path, f"expected pattern {pattern!r}"))
 
     if isinstance(value, int) and not isinstance(value, bool):
         minimum = schema.get("minimum")

@@ -92,6 +92,7 @@ TARGETS = (
             "cli-commands-core",
             "preview-owner-pid-note",
             "tailscale-sandbox-fallback",
+            "lan-preview",
         ),
         variables={
             "skill_path": "skills/visual-html-renderer/SKILL.md",
@@ -133,6 +134,7 @@ TARGETS = (
             "cli-commands-core",
             "preview-owner-pid-note",
             "tailscale-sandbox-fallback",
+            "lan-preview",
         ),
         variables={
             "skill_path": "skills/reviewable-design-doc/SKILL.md",

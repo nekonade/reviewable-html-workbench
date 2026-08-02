@@ -438,6 +438,28 @@ Codex / Claude では preview コマンドを一回限りの shell から起動�
 Codex sandbox内で `tailscale ip -4` が設定ファイル読み取りに失敗する場合は、`visual-html-renderer` と同じく `python3 -m scripts.html_review_workbench.preview_host_resolve` で取得したIPv4を `HTML_REVIEW_WORKBENCH_TAILSCALE_IP` に渡してから `preview --mode auto` を起動する。`error_code: bind_not_permitted` の場合は同じコマンドだけを承認済みのsandbox外実行として再試行し、`0.0.0.0`、独自server、静的HTMLへの切替は行わない。
 <!-- END SHARED: tailscale-sandbox-fallback -->
 
+<!-- BEGIN SHARED: lan-preview -->
+スマホなど同一LAN上の別端末からの閲覧をユーザーが明示した場合だけ、`--mode lan` を使う。
+
+```bash
+python3 -m scripts.html_review_workbench.cli preview \
+  --root <output-dir> \
+  --mode lan
+```
+
+返却JSONの `share_urls` をユーザーへ渡す。各URLは初回だけtoken付きで、ブラウザは認証cookie設定後にtokenなしURLへ移動する。`auto` をLAN公開へ変更せず、`0.0.0.0` や任意の手入力IPを使わない。信頼できる私設LAN専用であり、ゲストWi-Fiや不特定端末が参加するネットワークでは起動しない。HTTPでありHTTPSではないことを伝える。`bind_not_permitted` の場合だけ、同じ `preview --mode lan` コマンドを承認済みのsandbox外実行として1回再試行する。`auto` へ切り替えない。LAN IPが無い、`bind_failed`、またはいずれかの個別bindに失敗した場合は部分公開せず停止する。
+
+Use `--mode lan` only when the user explicitly asks to review from a phone or another device on the same LAN.
+
+```bash
+python3 -m scripts.html_review_workbench.cli preview \
+  --root <output-dir> \
+  --mode lan
+```
+
+Return the `share_urls` from the CLI JSON. Each URL contains a token only for the first request; the browser receives an authentication cookie and is redirected to a clean URL. Do not make `auto` publish to the LAN, and do not use `0.0.0.0` or a manually supplied address. Use LAN mode only on a trusted private network, never guest Wi-Fi or a network with untrusted devices, and tell the user that it is HTTP rather than HTTPS. For `bind_not_permitted` only, retry the same `preview --mode lan` command once in an approved environment outside the sandbox; do not switch to `auto`. If no LAN address is available, the error is `bind_failed`, or any individual bind fails, stop instead of exposing a partial listener set.
+<!-- END SHARED: lan-preview -->
+
 `preview` が `status: running` を返した場合、レビュー依頼の最終応答に `url` を必ず含める。ファイルパスだけで完了しない。標準では `--owner-pid` を渡さず、24時間アクセスが無い場合に idle timeout で自動停止させる。長寿命の所有プロセスが明確な場合だけ `--owner-pid <pid>` を使う。
 
 レビュー取り込み時は、最新のpreview sessionまたはユーザー指定の成果物rootから `annotations/comments.json` を読み込む。

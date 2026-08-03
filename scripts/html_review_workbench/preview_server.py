@@ -23,6 +23,10 @@ from scripts.html_review_workbench.preview_host_resolve import (
     detect_tailscale_ipv4,
     is_rfc1918_lan_ipv4,
 )
+from scripts.html_review_workbench.preview_settings import (
+    PreviewConfigurationError,
+    resolve_preview_mode,
+)
 from scripts.html_review_workbench.preview_runtime import (
     DocumentRevisionTracker,
     ReviewPreviewHandler,
@@ -42,14 +46,6 @@ DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
 LAN_TOKEN_QUERY_NAME = "rhw_access_token"
 LAN_TOKEN_HEADER_NAME = "X-Review-Token"
 SESSION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
-
-
-class PreviewConfigurationError(ValueError):
-    """Raised when a preview server would use an unsafe or invalid configuration."""
-
-    def __init__(self, message: str, *, error_code: str | None = None) -> None:
-        super().__init__(message)
-        self.error_code = error_code
 
 
 @dataclass(frozen=True)
@@ -197,7 +193,7 @@ def _wait_for_ready_signal(
 
 def start_preview(
     root: Path,
-    mode: PreviewMode = "auto",
+    mode: PreviewMode | None = None,
     owner_session: str | None = None,
     owner_pid: int | None = None,
     idle_timeout: float = DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS,
@@ -209,6 +205,7 @@ def start_preview(
     port に 0 を渡すと OS が空き port を割り当てる。URL を起動ごとに変えたくない
     場合 (ブラウザ側の保存領域は origin 単位のため) は明示的な port を渡す。
     """
+    mode = resolve_preview_mode(mode)
     root = root.resolve()
     if not root.is_dir():
         raise PreviewConfigurationError("preview root does not exist")

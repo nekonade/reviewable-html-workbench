@@ -224,13 +224,16 @@ def attach_image(args: argparse.Namespace) -> int:
 
 
 def preview(args: argparse.Namespace) -> int:
-    if args.mode == "off":
-        print(json.dumps({"status": "off", "root": args.root, "mode": args.mode}, ensure_ascii=False))
-        return 0
     try:
+        from scripts.html_review_workbench.preview_settings import resolve_preview_mode
+
+        mode = resolve_preview_mode(args.mode)
+        if mode == "off":
+            print(json.dumps({"status": "off", "root": args.root, "mode": mode}, ensure_ascii=False))
+            return 0
         session = start_preview(
             Path(args.root),
-            args.mode,
+            mode,
             owner_session=args.owner_session,
             owner_pid=args.owner_pid,
             idle_timeout=args.idle_timeout,
@@ -447,7 +450,7 @@ _COMMAND_SPECS: tuple[_CommandSpec, ...] = (
         "Start or describe a session-scoped preview runtime.",
         (
             _CommandArg("--root", required=True),
-            _CommandArg("--mode", kwargs={"choices": ["auto", "tailscale", "local", "lan", "off"], "default": "auto"}),
+            _CommandArg("--mode", kwargs={"choices": ["auto", "tailscale", "local", "lan", "off"], "default": None}),
             _CommandArg("--owner-session"),
             _CommandArg("--owner-pid", kwargs={"type": int}),
             _CommandArg(
@@ -472,7 +475,7 @@ _COMMAND_SPECS: tuple[_CommandSpec, ...] = (
         (
             _CommandArg("--payload", kwargs={"default": "-"}),
             _CommandArg("--ttl", kwargs={"type": float, "default": 1800.0}),
-            _CommandArg("--mode", kwargs={"choices": ["auto", "tailscale", "local"], "default": "auto"}),
+            _CommandArg("--mode", kwargs={"choices": ["auto", "tailscale", "local", "lan"], "default": None}),
         ),
         plan_preview,
     ),

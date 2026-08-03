@@ -45,7 +45,7 @@ Follow the language of the latest user request for progress updates, final respo
 7. `check-model` CLIで最終render前の文書モデル品質を検査する。
 8. `render` CLIでHTML bundleを生成する。
 9. `validate` CLIでHTML、asset、comment schema、図・画像の非空を検証する。
-10. ユーザー向け最終HTMLでは既定で `preview` CLIを `--mode auto` で起動し、返却JSONの `url` と `stop_command` を最終応答に必ず書く。
+10. ユーザー向け最終HTMLでは `--mode` を省略して共有設定（既定は認証付きLAN）で `preview` CLIを起動し、返却JSONの `url` と `stop_command` を最終応答に必ず書く。
 11. preview 起動直後に、Monitor ツールで `watch-comments` を開始する。これによりブラウザからのコメントを自動検知できるようになる。Monitor 起動コマンド: `python3 -m scripts.html_review_workbench.cli watch-comments --root <output-dir>`。自前の polling スクリプトではなく、この CLI を使うこと。イベント受信後の処理は `reviewable-design-doc` skill の「コメント自動回答と解決待ちゲート」セクションに従う。
 
 ## Basic Workflow
@@ -58,7 +58,7 @@ Follow the language of the latest user request for progress updates, final respo
 5. Read back the model before rendering and confirm that raw or unsupported content was not dumped into the model.
 6. If image blocks request generation, use the `imagegen` skill and attach images with `attach-image`.
 7. Run `check-model`, then `render`, then `validate`, then `preview`.
-8. For user-facing artifacts, use `preview --mode auto` by default and include the returned `url` and `stop_command` in the final response.
+8. For user-facing artifacts, omit `--mode` so the shared setting (authenticated LAN by default) is used, and include the returned `url` and `stop_command` in the final response.
 9. Start `watch-comments` immediately after preview startup so browser comments can be detected.
 
 ## HTML情報設計の規約
@@ -459,8 +459,7 @@ python3 -m scripts.html_review_workbench.cli validate \
   --root <output-dir>
 
 python3 -m scripts.html_review_workbench.cli preview \
-  --root <output-dir> \
-  --mode auto
+  --root <output-dir>
 
 python3 -m scripts.html_review_workbench.cli publish \
   --root <rendered-bundle-dir> \
@@ -473,7 +472,9 @@ Codex / Claude では preview コマンドを一回限りの shell から起動�
 <!-- END SHARED: preview-owner-pid-note -->
 
 <!-- BEGIN SHARED: tailscale-sandbox-fallback -->
-Codex sandbox内で `tailscale ip -4` が設定ファイル読み取りに失敗する場合は、preview本体をsandbox内で起動したまま、IPだけを小さいresolverで先に取得して渡す。
+標準previewは `--mode` を省略し、plugin rootの `preview-settings.json` にある `default_preview_mode` を使う。既定の `lan` で `bind_not_permitted` が出た場合は、同じ省略モードのコマンドだけを承認済みのsandbox外実行として再試行する。`0.0.0.0`、独自server、静的HTMLへの切替は行わない。
+
+ユーザーが明示的に `--mode auto` を選び、Codex sandbox内で `tailscale ip -4` の読み取りに失敗する場合は、preview本体をsandbox内で起動したまま、IPだけを小さいresolverで先に取得して渡す。
 
 ```bash
 python3 -m scripts.html_review_workbench.preview_host_resolve
@@ -483,30 +484,26 @@ HTML_REVIEW_WORKBENCH_TAILSCALE_IP=<tailscale-ip> \
     --root <output-dir> \
     --mode auto
 ```
-
-`preview` が `error_code: bind_not_permitted` を返した場合は、実行環境が待受socketを禁止している。同じ `preview --mode auto` コマンドだけを、承認済みのsandbox外実行として再試行する。`0.0.0.0`、独自server、静的HTMLへの切替は行わない。
 <!-- END SHARED: tailscale-sandbox-fallback -->
 
 <!-- BEGIN SHARED: lan-preview -->
-スマホなど同一LAN上の別端末からの閲覧をユーザーが明示した場合だけ、`--mode lan` を使う。
+plugin rootの `preview-settings.json` で `default_preview_mode` は `lan` に設定されている。標準のpreviewでは `--mode` を省略し、共有設定を使う。
 
 ```bash
 python3 -m scripts.html_review_workbench.cli preview \
-  --root <output-dir> \
-  --mode lan
+  --root <output-dir>
 ```
 
-返却JSONの `share_urls` をユーザーへ渡す。各URLは初回だけtoken付きで、ブラウザは認証cookie設定後にtokenなしURLへ移動する。`auto` をLAN公開へ変更せず、`0.0.0.0` や任意の手入力IPを使わない。信頼できる私設LAN専用であり、ゲストWi-Fiや不特定端末が参加するネットワークでは起動しない。HTTPでありHTTPSではないことを伝える。`bind_not_permitted` の場合だけ、同じ `preview --mode lan` コマンドを承認済みのsandbox外実行として1回再試行する。`auto` へ切り替えない。LAN IPが無い、`bind_failed`、またはいずれかの個別bindに失敗した場合は部分公開せず停止する。
+返却JSONの `share_urls` をユーザーへ渡す。各URLは初回だけtoken付きで、ブラウザは認証cookie設定後にtokenなしURLへ移動する。明示的な `--mode local|auto|tailscale|lan|off` は共有設定より優先する。`0.0.0.0` や任意の手入力IPを使わない。信頼できる私設LAN専用であり、ゲストWi-Fiや不特定端末が参加するネットワークでは起動しない。HTTPでありHTTPSではないことを伝える。`bind_not_permitted` の場合だけ、同じモード省略コマンドを承認済みのsandbox外実行として1回再試行する。LAN IPが無い、`bind_failed`、またはいずれかの個別bindに失敗した場合は部分公開せず停止する。設定ファイルが欠落・破損・不正な場合は `preview_config_invalid` で停止し、別モードへ暗黙fallbackしない。
 
-Use `--mode lan` only when the user explicitly asks to review from a phone or another device on the same LAN.
+The plugin-root `preview-settings.json` sets `default_preview_mode` to `lan`. Omit `--mode` for the standard preview so the shared setting is used.
 
 ```bash
 python3 -m scripts.html_review_workbench.cli preview \
-  --root <output-dir> \
-  --mode lan
+  --root <output-dir>
 ```
 
-Return the `share_urls` from the CLI JSON. Each URL contains a token only for the first request; the browser receives an authentication cookie and is redirected to a clean URL. Do not make `auto` publish to the LAN, and do not use `0.0.0.0` or a manually supplied address. Use LAN mode only on a trusted private network, never guest Wi-Fi or a network with untrusted devices, and tell the user that it is HTTP rather than HTTPS. For `bind_not_permitted` only, retry the same `preview --mode lan` command once in an approved environment outside the sandbox; do not switch to `auto`. If no LAN address is available, the error is `bind_failed`, or any individual bind fails, stop instead of exposing a partial listener set.
+Return the `share_urls` from the CLI JSON. Each URL contains a token only for the first request; the browser receives an authentication cookie and is redirected to a clean URL. Explicit `--mode local|auto|tailscale|lan|off` values override the shared setting. Do not use `0.0.0.0` or a manually supplied address. Use LAN mode only on a trusted private network, never guest Wi-Fi or a network with untrusted devices, and tell the user that it is HTTP rather than HTTPS. For `bind_not_permitted` only, retry the same mode-omitted preview command once in an approved environment outside the sandbox. If no LAN address is available, the error is `bind_failed`, or any individual bind fails, stop instead of exposing a partial listener set. Missing, malformed, or invalid settings must stop with `preview_config_invalid` and must not silently fall back to another mode.
 <!-- END SHARED: lan-preview -->
 
 長寿命の所有プロセスが明確に分かる場合だけ `--owner-pid <pid>` を使ってよい。一回限りの shell の `$$` や `$PPID` は短命プロセスを指すため使わない。
@@ -516,18 +513,18 @@ Return the `share_urls` from the CLI JSON. Each URL contains a token only for th
 
 ## CLI Usage in Codex
 
-Call only the shared CLI. Resolve the renderer repo root from this `SKILL.md`: two levels above `skills/visual-html-renderer/SKILL.md`. Run every `python3 -m scripts.html_review_workbench.cli ...` command from that repo root. If the current workspace does not contain `scripts/html_review_workbench/cli.py`, move to the renderer repo root instead of creating fallback HTML. Use `--mode off` only for explicit no-preview requests or tests; user-facing artifacts should default to `--mode auto`.
+Call only the shared CLI. Resolve the renderer repo root from this `SKILL.md`: two levels above `skills/visual-html-renderer/SKILL.md`. Run every `python3 -m scripts.html_review_workbench.cli ...` command from that repo root. If the current workspace does not contain `scripts/html_review_workbench/cli.py`, move to the renderer repo root instead of creating fallback HTML. Use `--mode off` only for explicit no-preview requests or tests; user-facing artifacts should omit `--mode` and use the shared setting.
 
 ## Preview URL提示とライフサイクル
 
 - `preview` が `status: running` を返した場合、最終応答に `url` を必ず含める。ファイルパスだけで完了しない。
-- `preview` が `status: off` または `status: failed` の場合、URLが無い理由を明示し、可能なら `--mode auto` で再実行してURL提示まで進める。
+- `preview` が `status: off` または `status: failed` の場合、URLが無い理由を明示する。共有設定を別モードで暗黙上書きせず、明示指定は利用者の意図がある場合だけ行う。
 - 標準では `--owner-pid` を渡さず、24時間アクセスが無い場合に idle timeout で自動停止させる。長寿命の所有プロセスが明確な場合だけ `--owner-pid <pid>` を使う。
 - 手動停止が必要な時だけ、返却JSONの `stop_command` を使う。PIDなしで全previewを停止しない。
 
 ## Preview URL and Lifecycle
 
-When `preview` returns `status: running`, include the `url` in the final response; a file path alone is not completion. If preview is off or failed, state the reason and try `--mode auto` when appropriate. Do not pass `--owner-pid` by default; the preview server stops after 24 hours without access. Use the returned `stop_command` only when manual cleanup is needed.
+When `preview` returns `status: running`, include the `url` in the final response; a file path alone is not completion. If preview is off or failed, state the reason and do not silently override the shared mode. Do not pass `--owner-pid` by default; the preview server stops after 24 hours without access. Use the returned `stop_command` only when manual cleanup is needed.
 
 ## 完了時の確認
 
@@ -569,7 +566,7 @@ Final responses must include: HTML design choices, generated `index.html` and `r
 - 図示は入力された構造を補助する目的に限定する。
 - ブラウザを自動で開かない。URL提示までを責務とする。
 - Preview Runtime は `0.0.0.0` にbindしない。
-- `--mode lan` はユーザーが同一LAN端末からの閲覧を明示した場合だけ使う。`auto` から暗黙にLAN公開しない。
+- モード省略時は共有設定の認証付きLANを使う。明示的な `--mode local|auto|tailscale|lan|off` だけが設定を上書きする。
 - 外部サービスへ投稿・アップロードする場合は別途承認ゲートを通す。
 
 ## Guards

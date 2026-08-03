@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Reviewable HTML Workbench — generate reviewable HTML documents with preview and review comment support.",
-    "version": "1.22.3"
+    "version": "1.22.4"
   },
   "plugins": [
     {
       "name": "reviewable-html-workbench-nekonade",
       "description": "Generate reviewable HTML documents, serve previews, collect comments, and feed review outcomes back into agent workflows.",
-      "version": "1.22.3",
+      "version": "1.22.4",
       "author": {
         "name": "nekonade"
       },

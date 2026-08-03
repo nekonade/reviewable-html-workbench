@@ -25,6 +25,7 @@ from scripts.html_review_workbench.markdown_lite import (
     to_html,
 )
 from scripts.html_review_workbench.preview_server import PreviewConfigurationError, PreviewMode, start_preview
+from scripts.html_review_workbench.preview_settings import resolve_preview_mode
 from scripts.html_review_workbench.render import render_bundle
 from scripts.html_review_workbench.validate_bundle import validate_bundle
 
@@ -102,11 +103,12 @@ def read_payload(source: str | None) -> dict[str, Any]:
 def create_plan_preview(
     payload: dict[str, Any],
     ttl: float = DEFAULT_TTL_SECONDS,
-    mode: PreviewMode = "auto",
+    mode: PreviewMode | None = None,
     preview_starter: Any = start_preview,
     cleanup_starter: Any = None,
     bundle_validator: Any = validate_bundle,
 ) -> PlanPreviewResult:
+    mode = resolve_preview_mode(mode)
     if ttl <= 0:
         raise PlanPreviewError("ttl must be positive")
     if cleanup_starter is None:

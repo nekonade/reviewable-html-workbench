@@ -44,8 +44,7 @@ python3 -m scripts.html_review_workbench.cli validate \\
   --root <output-dir>
 
 python3 -m scripts.html_review_workbench.cli preview \\
-  --root <output-dir> \\
-  --mode auto
+  --root <output-dir>
 
 python3 -m scripts.html_review_workbench.cli publish \\
   --root <rendered-bundle-dir> \\
@@ -74,8 +73,7 @@ python3 -m scripts.html_review_workbench.cli validate \\
   --root <output-dir>
 
 python3 -m scripts.html_review_workbench.cli preview \\
-  --root <output-dir> \\
-  --mode auto
+  --root <output-dir>
 ```"""
 
 
@@ -107,7 +105,11 @@ TARGETS = (
                 "標準手順では `--owner-pid` を渡さない。preview server は 24時間アクセスが無い場合に idle timeout で自動停止する。"
             ),
             "tailscale_sandbox_fallback_ja": (
-                "Codex sandbox内で `tailscale ip -4` が設定ファイル読み取りに失敗する場合は、"
+                "標準previewは `--mode` を省略し、plugin rootの `preview-settings.json` にある "
+                "`default_preview_mode` を使う。既定の `lan` で `bind_not_permitted` が出た場合は、"
+                "同じ省略モードのコマンドだけを承認済みのsandbox外実行として再試行する。"
+                "`0.0.0.0`、独自server、静的HTMLへの切替は行わない。\n\n"
+                "ユーザーが明示的に `--mode auto` を選び、Codex sandbox内で `tailscale ip -4` の読み取りに失敗する場合は、"
                 "preview本体をsandbox内で起動したまま、IPだけを小さいresolverで先に取得して渡す。\n\n"
                 "```bash\n"
                 "python3 -m scripts.html_review_workbench.preview_host_resolve\n\n"
@@ -115,10 +117,7 @@ TARGETS = (
                 "  python3 -m scripts.html_review_workbench.cli preview \\\n"
                 "    --root <output-dir> \\\n"
                 "    --mode auto\n"
-                "```\n\n"
-                "`preview` が `error_code: bind_not_permitted` を返した場合は、実行環境が待受socketを禁止している。"
-                "同じ `preview --mode auto` コマンドだけを、承認済みのsandbox外実行として再試行する。"
-                "`0.0.0.0`、独自server、静的HTMLへの切替は行わない。"
+                "```"
             ),
         },
     ),
@@ -155,11 +154,13 @@ TARGETS = (
                 "一回限りの shell の `$$` や `$PPID` は短命プロセスを指すため使わない。"
             ),
             "tailscale_sandbox_fallback_ja": (
-                "Codex sandbox内で `tailscale ip -4` が設定ファイル読み取りに失敗する場合は、"
+                "標準previewは `--mode` を省略し、plugin rootの `preview-settings.json` にある "
+                "`default_preview_mode` を使う。既定の `lan` で `bind_not_permitted` が出た場合は、"
+                "同じ省略モードのコマンドだけを承認済みのsandbox外実行として再試行する。"
+                "`0.0.0.0`、独自server、静的HTMLへの切替は行わない。\n\n"
+                "ユーザーが明示的に `--mode auto` を選び、Codex sandbox内で `tailscale ip -4` の読み取りに失敗する場合は、"
                 "`visual-html-renderer` と同じく `python3 -m scripts.html_review_workbench.preview_host_resolve` "
                 "で取得したIPv4を `HTML_REVIEW_WORKBENCH_TAILSCALE_IP` に渡してから `preview --mode auto` を起動する。"
-                "`error_code: bind_not_permitted` の場合は同じコマンドだけを承認済みのsandbox外実行として再試行し、"
-                "`0.0.0.0`、独自server、静的HTMLへの切替は行わない。"
             ),
         },
     ),

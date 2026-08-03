@@ -179,6 +179,34 @@ class PlanPreviewTest(unittest.TestCase):
             if result.root.exists():
                 stop_plan_preview(result.root)
 
+    def test_create_plan_preview_omitted_mode_uses_shared_lan_setting(self) -> None:
+        seen: dict[str, object] = {}
+
+        def fake_start_preview(root: Path, mode: str, idle_timeout: float) -> SimpleNamespace:
+            seen["mode"] = mode
+            return SimpleNamespace(
+                url="http://192.168.13.10:54321/index.html",
+                pid=os.getpid(),
+                process=None,
+            )
+
+        with unittest.mock.patch(
+            "scripts.html_review_workbench.plan_preview.resolve_preview_mode",
+            return_value="lan",
+        ) as resolver:
+            result = create_plan_preview(
+                _payload(),
+                ttl=60,
+                preview_starter=fake_start_preview,
+                cleanup_starter=lambda root, pid, ttl: None,
+            )
+        try:
+            self.assertEqual(seen["mode"], "lan")
+            resolver.assert_called_once_with(None)
+        finally:
+            if result.root.exists():
+                stop_plan_preview(result.root)
+
     def test_create_plan_preview_writes_claude_session_sentinel(self) -> None:
         old_session_id = os.environ.get("CLAUDE_SESSION_ID")
         session_id = f"test-plan-preview-{os.getpid()}"

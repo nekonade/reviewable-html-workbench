@@ -84,19 +84,19 @@ Put the full markdown plan text that will appear in `<proposed_plan>` into `sour
 ## CLI手順
 
 1. renderer repo root を作業ディレクトリにする。現在のチャットやworkspaceのcwdをrepo rootとして扱わない。
-2. payloadを標準入力で渡して、次を実行する。preview は `auto` mode を既定にし、Tailscale IPv4 を検出できる場合は Tailscale URL を優先する。
+2. payloadを標準入力で渡して、次を実行する。`--mode` を省略するとplugin rootの `preview-settings.json` を読み、既定の認証付きLAN modeを使う。
 
 ```bash
-python3 -m scripts.html_review_workbench.cli plan-preview --payload - --ttl 1800 --mode auto
+python3 -m scripts.html_review_workbench.cli plan-preview --payload - --ttl 1800
 ```
 
 3. 成功したら返却JSONの `url` を `<proposed_plan>` 本文に入れる。推奨表記:
 
 ```text
-Plan preview: http://<tailscale-ip-or-127.0.0.1>:<port>/index.html
+Plan preview: http://<private-lan-ip>:<port>/index.html
 ```
 
-Codex sandbox内で Tailscale 検出に失敗する場合は、IPだけを先に取得して `HTML_REVIEW_WORKBENCH_TAILSCALE_IP=<tailscale-ip>` を渡してから `plan-preview --mode auto` を起動する。
+明示的な `--mode local|auto|tailscale|lan` は共有設定より優先する。`plan-preview` は `off` を受理しないため、不要ならこのskill自体を起動しない。設定が欠落・破損・不正な場合は `preview_config_invalid` として失敗し、別modeへ暗黙fallbackしない。Tailscaleを明示的に使う場合だけ `--mode auto` または `--mode tailscale` を指定する。
 
 4. 失敗しても計画提示を止めない。代わりに短い理由を入れる。
 
@@ -108,7 +108,7 @@ Plan preview: unavailable (<short reason>)
 
 ## CLI Workflow
 
-Run the CLI from the renderer repo root. Pass the plan payload through standard input with `python3 -m scripts.html_review_workbench.cli plan-preview --payload - --ttl 1800 --mode auto`. On success, insert `Plan preview: <url>` into `<proposed_plan>`. On failure, do not block the plan; insert `Plan preview: unavailable (<short reason>)`. The returned `stop_command` is for agent cleanup and normally should not be handed to the user.
+Run the CLI from the renderer repo root. Pass the plan payload through standard input with `python3 -m scripts.html_review_workbench.cli plan-preview --payload - --ttl 1800`. Omitting `--mode` uses the plugin-root shared setting, which defaults to authenticated LAN. Explicit `local`, `auto`, `tailscale`, or `lan` overrides it; `plan-preview` does not accept `off`, so skip this skill when no plan preview is wanted. Invalid settings fail with `preview_config_invalid` without a silent fallback. On success, insert `Plan preview: <url>` into `<proposed_plan>`. On failure, do not block the plan; insert `Plan preview: unavailable (<short reason>)`. The returned `stop_command` is for agent cleanup and normally should not be handed to the user.
 
 ## 計画本文との関係
 
@@ -128,9 +128,9 @@ The authoritative implementation plan is the `<proposed_plan>` text, not the pre
 - Plan Mode の前にhookを自動追加しない。
 - `output/` やplugin cacheにpreview成果物を残さない。
 - 外部アップロードを使わない。
-- Preview Runtime は `auto` mode で Tailscale IPv4 を優先し、検出できない場合だけ `127.0.0.1` にfallbackする。
+- モード省略時は共有設定の認証付きLANを使う。Tailscaleを使う場合だけ `--mode auto` または `--mode tailscale` を明示する。
 - preview URLを正式な実装基準として扱わない。
 
 ## Guards
 
-Do not ask the user to run the CLI. Do not auto-add hooks before Plan Mode. Do not leave preview artifacts in `output/` or plugin cache. Do not use external uploads. Prefer Tailscale IPv4 in `auto` mode and fall back to `127.0.0.1` only when needed. Do not treat the preview URL as the authoritative implementation plan.
+Do not ask the user to run the CLI. Do not auto-add hooks before Plan Mode. Do not leave preview artifacts in `output/` or plugin cache. Do not use external uploads. Omitting the mode uses the shared authenticated-LAN setting; use `--mode auto` or `--mode tailscale` only when Tailscale is explicitly wanted. Do not treat the preview URL as the authoritative implementation plan.

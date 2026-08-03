@@ -23,7 +23,7 @@
 ## 標準手順
 
 1. agentへ「このレビュー画面を同じLANのスマホから開けるようにして」と依頼します。
-2. agentが `preview --mode lan` を実行し、返した `share_urls` のうちスマホから到達できるURLを開きます。
+2. agentが `preview` の `--mode` を省略して実行し、共有設定 `preview-settings.json` の既定 `lan` で返した `share_urls` のうちスマホから到達できるURLを開きます。
 3. 初回表示後、アドレスバーに `rhw_access_token` が残っていないことを確認します。
 4. スマホでコメントを1件保存し、作業PC側のレビュー画面とagentの `watch-comments` に反映されることを確認します。
 5. 作業PC側で更新通知を送り、スマホ側に通知が表示されることを確認します。
@@ -47,4 +47,5 @@
 
 - LAN modeはHTTPで、TLS暗号化はありません。信頼できないネットワークではTailscale modeを使用します。
 - `auto` modeは従来どおりTailscale優先・localhost fallbackで、暗黙にLAN公開しません。
+- 通常の `preview` だけは `--mode local|auto|tailscale|lan|off` で共有設定を明示上書きできます。`plan-preview` は `off` を受理しないため、不要な場合は実行しません。
 - 一部のLAN IPだけbindできない場合も部分公開せず、session全体が安全に停止します。

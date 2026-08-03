@@ -1,6 +1,6 @@
 [project]
 name = "reviewable-html-workbench-nekonade"
-version = "1.22.3"
+version = "1.22.4"
 description = "Shared scripts for reviewable HTML generation and feedback ingestion."
 requires-python = ">=3.11"
 

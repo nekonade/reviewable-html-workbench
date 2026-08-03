@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.html_review_workbench import __version__
+from scripts.html_review_workbench.comment_store import CommentStore, resolve_expected_document_id
 from scripts.html_review_workbench.common import (
     MERMAID_INIT_JS,
     PUBLISH_EXPORT_JS_PATH,
@@ -37,6 +38,8 @@ INTERACTIVE_STATE_JS_PATH = ROOT / "templates" / "assets" / "interactive-state.j
 def render_bundle(model_path: Path, output_dir: Path) -> Path:
     model_bytes = model_path.read_bytes()
     model = json.loads(model_bytes.decode("utf-8"))
+
+    CommentStore(output_dir).initialize(resolve_expected_document_id(output_dir, model_path))
 
     output_dir.mkdir(parents=True, exist_ok=True)
     assets_dir = output_dir / "assets"

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from scripts.html_review_workbench.comment_store import CommentStore
+from scripts.html_review_workbench.comment_store import CommentStore, resolve_expected_document_id
 from scripts.html_review_workbench.ingest_review import DEFAULT_STATE_PATH, classify_thread
 
 
@@ -16,9 +16,12 @@ class GateResult:
     gate: str
     blocking_threads: list[dict[str, str]]
     resolved_actionable: list[dict[str, str]]
+    error_code: str | None = None
 
     def to_payload(self) -> dict[str, Any]:
         result: dict[str, Any] = {"gate": self.gate}
+        if self.error_code:
+            result["error_code"] = self.error_code
         if self.blocking_threads:
             result["blocking_threads"] = self.blocking_threads
         if self.resolved_actionable:
@@ -39,10 +42,23 @@ def check_gate(
     (candidates for document modification).
     """
     root = root.resolve()
+    expected_document_id = resolve_expected_document_id(root)
     store = CommentStore(root, comments_path)
-    payload = store.read("document")
+    payload = store.read(expected_document_id)
 
     state = _load_state(root, state_path)
+
+    if not payload.get("comments"):
+        verification = state.get("review_verification") if isinstance(state, dict) else None
+        confirmation_status = verification.get("status") if isinstance(verification, dict) else None
+        if confirmation_status == "confirmed_empty" and state.get("document_id") == expected_document_id:
+            return GateResult(gate="open", blocking_threads=[], resolved_actionable=[])
+        return GateResult(
+            gate="blocked",
+            blocking_threads=[],
+            resolved_actionable=[],
+            error_code="review_not_verified",
+        )
 
     blocking: list[dict[str, str]] = []
     resolved_actionable: list[dict[str, str]] = []

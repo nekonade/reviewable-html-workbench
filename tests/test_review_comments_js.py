@@ -230,10 +230,68 @@ class ReviewCommentsJavaScriptTest(unittest.TestCase):
         en_block = script[script.index("en: {") : script.index("},\n  });")]
 
         self.assertIn("function showSaveError", script)
-        self.assertIn("var body = await response.json();", save_block)
-        self.assertIn("showSaveError(errorMessage);", save_block)
+        self.assertIn("body = await response.json();", save_block)
+        self.assertIn("markUnsynced(\"\");", save_block)
         self.assertIn("saveError:", ja_block)
         self.assertIn("saveError:", en_block)
+
+    def test_save_comments_marks_http_and_transport_failures_as_unsynchronized(self) -> None:
+        script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
+        save_block = script[script.index("async function saveComments") : script.index("function scheduleSelectionCapture")]
+        ja_block = script[script.index("ja: {") : script.index("},\n    en: {")]
+        en_block = script[script.index("en: {") : script.index("},\n  });")]
+
+        self.assertIn("response.ok && body?.ok === true", save_block)
+        self.assertGreaterEqual(save_block.count("markUnsynced(\"\");"), 2)
+        self.assertIn("return false;", save_block)
+        self.assertIn("if (response.ok && body?.ok === true)", save_block)
+        self.assertIn("このブラウザ内にのみ保存されています。Exportして退避してください", ja_block)
+        self.assertIn("Browser only · not synchronized", en_block)
+
+    def test_pending_local_comments_are_not_replaced_or_automatically_uploaded(self) -> None:
+        script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
+        load_block = script[script.index("async function loadComments") : script.index("async function saveComments")]
+        save_block = script[script.index("async function saveComments") : script.index("function scheduleSelectionCapture")]
+
+        self.assertIn("if (hasPendingSync())", load_block)
+        self.assertIn("state.comments = local;", load_block)
+        self.assertIn("markUnsynced(\"\", false);", load_block)
+        self.assertIn("!options.allowPendingSync", save_block)
+        self.assertIn("function rememberPendingSync()", script)
+        self.assertIn("function clearPendingSync()", script)
+        self.assertIn("function commentsMatchDocument(payload)", script)
+
+    def test_legacy_unsynchronized_local_comments_are_preserved_only_against_empty_remote(self) -> None:
+        script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
+        load_block = script[script.index("async function loadComments") : script.index("async function saveComments")]
+        sse_block = script[script.index("async function fetchAndMergeComments") : script.index("function mergeRemoteComments")]
+
+        self.assertIn("hasLegacyUnsyncedLocalComments(local, remote)", load_block)
+        self.assertIn("state.comments = local;", load_block)
+        self.assertIn("markUnsynced(\"\");", load_block)
+        self.assertIn("function hasLegacyUnsyncedLocalComments(local, remote)", script)
+        self.assertIn("local?.comments?.length && !remote?.comments?.length", script)
+        self.assertNotIn("JSON.stringify(thread) !== JSON.stringify(remoteThread)", script)
+        self.assertIn("if (hasPendingSync())", sse_block)
+
+    def test_import_rejects_comments_for_a_different_document(self) -> None:
+        script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
+        import_block = script[script.index("function importComments") : script.index("function readLocalComments")]
+
+        self.assertIn("rawCommentsMatchDocument(rawImported)", import_block)
+        self.assertIn("commentsMatchDocument(imported)", import_block)
+        self.assertIn("showImportError();", import_block)
+        self.assertIn("saveComments({ allowPendingSync: true });", import_block)
+        self.assertIn("importDocumentMismatch:", script)
+        self.assertIn("function rawCommentsMatchDocument(payload)", script)
+
+    def test_unsynchronized_comments_cannot_be_marked_resolved(self) -> None:
+        script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
+        status_block = script[script.index("async function updateThreadStatus") : script.index("function refreshThreadDisplay")]
+
+        self.assertIn("!state.serverWritable || hasPendingSync()", status_block)
+        self.assertIn("const previousStatus = thread.status;", status_block)
+        self.assertIn("thread.status = previousStatus;", status_block)
 
     def test_event_source_initialized_after_load(self) -> None:
         script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
@@ -275,7 +333,7 @@ class ReviewCommentsJavaScriptTest(unittest.TestCase):
         self.assertIn("await updateThreadStatus(thread, COMMENT_STATUS.resolved);", resolve_block)
         self.assertIn("await updateThreadStatus(thread, COMMENT_STATUS.needsAgentReview);", resolve_block)
         self.assertNotIn("renderComments();", resolve_block)
-        self.assertIn("await saveComments();", status_block)
+        self.assertIn("if (!await saveComments())", status_block)
         self.assertIn("refreshThreadDisplay(thread);", status_block)
         self.assertIn("function replaceCommentCard(thread)", status_block)
         self.assertIn("current.replaceWith(createCommentCard(thread, index + 1));", status_block)

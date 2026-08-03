@@ -35,7 +35,10 @@
       publishToast: "公開用HTMLを書き出しました",
       agentReplied: "エージェントが返信しました",
       docUpdated: "ドキュメントが更新されました。リロードして最新版を確認できます",
-      saveError: "コメント保存エラー: ",
+      savedStatus: "保存済み",
+      unsyncedStatus: "このブラウザ内のみ・未同期",
+      saveError: "コメントはこのブラウザ内にのみ保存されています。Exportして退避してください",
+      importDocumentMismatch: "Importしたコメントの資料IDが、このレビュー画面と一致しません。",
       reloadBtn: "リロード",
       closeBtn: "閉じる",
     },
@@ -72,7 +75,10 @@
       publishToast: "Published HTML exported",
       agentReplied: "Agent replied",
       docUpdated: "Document has been updated. Reload to see the latest version.",
-      saveError: "Comment save error: ",
+      savedStatus: "Saved",
+      unsyncedStatus: "Browser only · not synchronized",
+      saveError: "Comments are saved only in this browser. Export them for safekeeping.",
+      importDocumentMismatch: "The imported comments belong to a different document.",
       reloadBtn: "Reload",
       closeBtn: "Close",
     },
@@ -83,6 +89,7 @@
 
   const COMMENTS_URL = "annotations/comments.json";
   const STORAGE_PREFIX = "reviewable-html-comments:";
+  const PENDING_SYNC_PREFIX = "reviewable-html-comments-pending:";
   const THEME_STORAGE_KEY = "reviewable-theme";
   const COMMENT_STATUS = Object.freeze({
     needsAgentReview: "needs_agent_review",
@@ -97,6 +104,7 @@
 
   const documentId = document.querySelector("[data-document-id]")?.dataset.documentId || "document";
   const storageKey = STORAGE_PREFIX + documentId;
+  const pendingSyncKey = PENDING_SYNC_PREFIX + documentId;
   const state = {
     comments: { schema_version: "1.0", document_id: documentId, comments: [] },
     selected: null,
@@ -207,47 +215,64 @@
 
   async function loadComments() {
     const local = readLocalComments();
+    if (hasPendingSync()) {
+      state.comments = local;
+      markUnsynced("", false);
+      renderComments();
+      return;
+    }
     try {
       const response = await fetch(COMMENTS_URL, { cache: "no-store" });
       if (response.ok) {
-        state.comments = normalizeComments(await response.json());
-        state.serverWritable = true;
+        const remote = normalizeComments(await response.json());
+        if (!commentsMatchDocument(remote)) {
+          throw new Error("document_id_mismatch");
+        }
+        if (hasLegacyUnsyncedLocalComments(local, remote)) {
+          state.comments = local;
+          markUnsynced("");
+          renderComments();
+          return;
+        }
+        state.comments = remote;
+        markSynced();
       } else {
         state.comments = local;
+        markUnsynced("");
       }
     } catch (_error) {
       state.comments = local;
+      markUnsynced("");
     }
     writeLocalComments();
     renderComments();
   }
 
-  async function saveComments() {
+  async function saveComments(options = {}) {
     writeLocalComments();
+    if (hasPendingSync() && !options.allowPendingSync) {
+      markUnsynced("", false);
+      return false;
+    }
     try {
       const response = await fetch(COMMENTS_URL, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(state.comments, null, 2),
       });
-      if (response.ok) {
-        state.serverWritable = true;
-        setStatus("comments.json");
-      } else {
-        var errorMessage = "";
-        try {
-          var body = await response.json();
-          errorMessage = body.error || "";
-        } catch (_parseErr) { /* ignore */ }
-        state.serverWritable = false;
-        setStatus("standalone");
-        showSaveError(errorMessage);
+      var body = null;
+      try {
+        body = await response.json();
+      } catch (_parseErr) { /* malformed or non-JSON failure */ }
+      if (response.ok && body?.ok === true) {
+        markSynced();
+        return true;
       }
-      return response.ok;
+      markUnsynced("");
+      return false;
     } catch (_error) {
-      state.serverWritable = false;
-      setStatus("standalone");
-      return true;
+      markUnsynced("");
+      return false;
     }
   }
 
@@ -378,7 +403,7 @@
     });
     renderCommentCards();
     applyFilterVisibility();
-    setStatus(state.serverWritable ? "comments.json" : "standalone");
+    setSyncStatus();
     schedulePositionCards();
   }
 
@@ -738,8 +763,17 @@
     if (!thread || thread.status === status) {
       return;
     }
+    if (!state.serverWritable || hasPendingSync()) {
+      markUnsynced("", false);
+      return;
+    }
+    const previousStatus = thread.status;
     thread.status = status;
-    await saveComments();
+    if (!await saveComments()) {
+      thread.status = previousStatus;
+      refreshThreadDisplay(thread);
+      return;
+    }
     refreshThreadDisplay(thread);
     activate(thread.id, false);
   }
@@ -750,7 +784,7 @@
     updateBlockCommentState(thread.block_id);
     updateCommentCount();
     applyFilterVisibility();
-    setStatus(state.serverWritable ? "comments.json" : "standalone");
+    setSyncStatus();
     schedulePositionCards();
   }
 
@@ -1405,8 +1439,18 @@
     }
     const reader = new FileReader();
     reader.addEventListener("load", async () => {
-      state.comments = normalizeComments(JSON.parse(String(reader.result)));
-      await saveComments();
+      const rawImported = JSON.parse(String(reader.result));
+      if (!rawCommentsMatchDocument(rawImported)) {
+        showImportError();
+        return;
+      }
+      const imported = normalizeComments(rawImported);
+      if (!commentsMatchDocument(imported)) {
+        showImportError();
+        return;
+      }
+      state.comments = imported;
+      await saveComments({ allowPendingSync: true });
       renderComments();
     });
     reader.readAsText(file);
@@ -1419,9 +1463,10 @@
       return { schema_version: "1.0", document_id: documentId, comments: [] };
     }
     try {
-      return normalizeComments(JSON.parse(raw));
+      const comments = normalizeComments(JSON.parse(raw));
+      return commentsMatchDocument(comments) ? comments : emptyComments();
     } catch (_error) {
-      return { schema_version: "1.0", document_id: documentId, comments: [] };
+      return emptyComments();
     }
   }
 
@@ -1435,6 +1480,32 @@
       document_id: typeof payload.document_id === "string" && payload.document_id ? payload.document_id : documentId,
       comments: Array.isArray(payload.comments) ? payload.comments.map(normalizeThread) : [],
     };
+  }
+
+  function emptyComments() {
+    return { schema_version: "1.0", document_id: documentId, comments: [] };
+  }
+
+  function commentsMatchDocument(payload) {
+    return Boolean(
+      payload
+      && payload.document_id === documentId
+      && Array.isArray(payload.comments)
+      && payload.comments.every((thread) => thread?.document_id === documentId)
+    );
+  }
+
+  function hasLegacyUnsyncedLocalComments(local, remote) {
+    return Boolean(local?.comments?.length && !remote?.comments?.length);
+  }
+
+  function rawCommentsMatchDocument(payload) {
+    return Boolean(
+      payload
+      && payload.document_id === documentId
+      && Array.isArray(payload.comments)
+      && payload.comments.every((thread) => thread?.document_id === documentId)
+    );
   }
 
   function normalizeThread(thread) {
@@ -1468,6 +1539,38 @@
 
   function setStatus(label) {
     ui.status.textContent = label;
+  }
+
+  function setSyncStatus() {
+    setStatus(state.serverWritable ? t.savedStatus : t.unsyncedStatus);
+  }
+
+  function markSynced() {
+    state.serverWritable = true;
+    clearPendingSync();
+    document.getElementById("reviewSaveError")?.remove();
+    setSyncStatus();
+  }
+
+  function markUnsynced(errorMessage, remember = true) {
+    state.serverWritable = false;
+    if (remember && state.comments.comments.length > 0) {
+      rememberPendingSync();
+    }
+    setSyncStatus();
+    showSaveError(errorMessage || "");
+  }
+
+  function hasPendingSync() {
+    return safeLocalStorageGet(pendingSyncKey) === "true";
+  }
+
+  function rememberPendingSync() {
+    safeLocalStorageSet(pendingSyncKey, "true");
+  }
+
+  function clearPendingSync() {
+    safeLocalStorageRemove(pendingSyncKey);
   }
 
   function closestReviewBlock(node) {
@@ -1624,6 +1727,14 @@
     }
   }
 
+  function safeLocalStorageRemove(key) {
+    try {
+      window.localStorage.removeItem(key);
+    } catch (_error) {
+      // localStorage can be disabled in strict browser modes.
+    }
+  }
+
   function initEventSource() {
     if (typeof EventSource === "undefined") {
       return;
@@ -1658,6 +1769,9 @@
   }
 
   async function fetchAndMergeComments() {
+    if (hasPendingSync()) {
+      return;
+    }
     try {
       var response = await fetch(COMMENTS_URL, { cache: "no-store" });
       if (!response.ok) {
@@ -1753,6 +1867,14 @@
   }
 
   function showSaveError(errorMessage) {
+    showErrorBanner(t.saveError, errorMessage);
+  }
+
+  function showImportError() {
+    showErrorBanner(t.importDocumentMismatch, "");
+  }
+
+  function showErrorBanner(message, errorMessage) {
     var existing = document.getElementById("reviewSaveError");
     if (existing) {
       existing.remove();
@@ -1761,7 +1883,7 @@
     banner.id = "reviewSaveError";
     banner.className = "review-save-error";
     banner.innerHTML = [
-      '<span class="rse-text">' + t.saveError + escapeHtml(errorMessage) + '</span>',
+      '<span class="rse-text">' + escapeHtml(message) + (errorMessage ? " " + escapeHtml(errorMessage) : "") + '</span>',
       '<button type="button" class="rse-close" aria-label="close">&times;</button>',
     ].join("");
     banner.querySelector(".rse-close").addEventListener("click", function () {

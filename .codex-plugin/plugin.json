@@ -1,6 +1,6 @@
 {
   "name": "reviewable-html-workbench-nekonade",
-  "version": "1.22.4",
+  "version": "1.22.5",
   "description": "Generate reviewable HTML documents, serve previews, collect comments, and feed review outcomes back into agent workflows.",
   "author": {
     "name": "nekonade",

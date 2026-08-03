@@ -147,6 +147,14 @@ When comments are added, the agent can read them, classify what needs action or 
 
 If the agent needs clarification, answer in the thread. When the thread is resolved, the agent can apply the agreed document changes, re-render the HTML, and show a browser notification so you can reload when ready.
 
+### Comment persistence and recovery
+
+`comments.json` is tied to the rendered document's `document_id`. A newly rendered bundle initializes an empty comment file with the same ID, and the preview rejects mismatched comment writes instead of silently treating them as an empty review.
+
+When the page shows **“Comments are saved only in this browser. Export them for safekeeping.”**, the server did not confirm the write. Export the comments before closing or reloading the tab. After the server is available again, use **Import** in the same document to explicitly retry the saved export; only an export whose document and thread IDs match the open document is accepted. Do not copy or edit `annotations/comments.json` by hand.
+
+Agents should run `ingest-review` with the source model. A `comments_document_id_mismatch` or `review_not_verified` result is a stop condition: do not update the document model or treat the review gate as open. An intentionally empty review requires a human confirmation through `--confirm-empty-review`.
+
 ### 5. Preview plans before implementation
 
 For implementation plans, ask for a visual plan preview:
@@ -324,6 +332,14 @@ agent が返した preview URL をブラウザで開きます。本文や画像�
 ```
 
 agent はコメント本文と選択範囲を読み、回答・受領・確認依頼が必要なコメントには `add-reply` で同じ HTML コメントスレッドへ返信します。チャットだけで回答して終わるのではなく、ブラウザ上のコメントと回答が対応する形で残ります。解決済みになった指摘は、document model に反映して再 render します。
+
+### コメント保存と復旧
+
+`comments.json` は、生成した資料の `document_id` と必ず対応します。新規renderは同じIDの空コメントファイルを作成し、previewはIDが食い違うコメント保存を、空レビューとして続行せず拒否します。
+
+画面に **「コメントはこのブラウザ内にのみ保存されています。Exportして退避してください」** と表示された場合、サーバー側への保存は確認できていません。タブを閉じたり再読み込みしたりする前にExportしてください。サーバーが復旧した後、同じ資料の画面で **Import** を使い、そのExportを明示的に再送します。開いている資料と親ID・全コメントのIDが一致するExportだけが受理されます。`annotations/comments.json` をコピー・直接編集して復旧してはいけません。
+
+agentは必ず元のdocument modelを指定して `ingest-review` を実行します。`comments_document_id_mismatch` または `review_not_verified` が返ったら、資料modelを変更せず、gateをopenとして扱わずに停止します。コメントなしでレビュー完了とする場合だけ、人が確認した上で `--confirm-empty-review` を使います。
 
 ### 4. 実装前に計画を HTML で確認する
 

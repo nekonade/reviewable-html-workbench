@@ -310,7 +310,7 @@ IMPORTANT: レビューコメントへの回答は、必ず `add-reply` CLI で 
 
 ### 手順
 
-1. `ingest-review` CLI でコメントを分類し、`annotations/review-cycle-state.json` に状態を保存する。`ingest-review` はコメントスレッドへ返信を書かない。
+1. 必ず元の `document-model.json` を `--model` で指定して `ingest-review` CLIを実行し、コメントを分類して `annotations/review-cycle-state.json` に状態を保存する。`ingest-review` はコメントスレッドへ返信を書かない。
 2. 分類結果に関係なく、各コメントの `comment` と `selected_text` を読み、設計資料の該当箇所の文脈を踏まえてコメントの意図を理解する。
 3. 回答・受領・確認依頼が必要なコメントには、実質的な回答を `add-reply` CLI で HTML コメントスレッドに書き戻す。
 4. `actionable` なコメントは、解決待ちゲートが開いてから設計へ反映し、必要に応じて再 render する。
@@ -345,7 +345,7 @@ agent は Monitor ツールでこのプロセスの stdout を監視する。各
 
 `watch-comments` から `comment_updated` イベントを受信したら:
 
-1. `ingest-review --root <dir>` でコメントを分類し、状態だけを保存する。`ingest-review` の実行だけで返信が追加されることはない。
+1. `ingest-review --root <dir> --model <document-model.json>` でコメントを分類し、状態だけを保存する。`ingest-review` の実行だけで返信が追加されることはない。
 2. `comment` と `selected_text` を読み、設計資料の文脈を踏まえて実質的な回答を作成する。
 3. 回答・受領・確認依頼が必要なコメントにだけ `add-reply --root <dir> --thread-id <id> --body "<reply>"` で HTML コメントスレッドに書き戻す。
 4. 回答本文をコンソール（会話）にも出力する。ユーザーはブラウザとコンソールの両方で回答を確認できる。
@@ -461,12 +461,24 @@ Return the `share_urls` from the CLI JSON. Each URL contains a token only for th
 
 `preview` が `status: running` を返した場合、レビュー依頼の最終応答に `url` を必ず含める。ファイルパスだけで完了しない。標準では `--owner-pid` を渡さず、24時間アクセスが無い場合に idle timeout で自動停止させる。長寿命の所有プロセスが明確な場合だけ `--owner-pid <pid>` を使う。
 
-レビュー取り込み時は、最新のpreview sessionまたはユーザー指定の成果物rootから `annotations/comments.json` を読み込む。
+レビュー取り込み時は、最新のpreview sessionまたはユーザー指定の成果物rootから `annotations/comments.json` を読み込む。必ずそのbundleをrenderした正本の `document-model.json` を指定し、資料IDとコメント親・各スレッドIDの一致を検証する。
 
 ```bash
 python3 -m scripts.html_review_workbench.cli ingest-review \
-  --root <output-dir>
+  --root <output-dir> \
+  --model <document-model.json>
 ```
+
+`comments_document_id_mismatch` が返った場合は、`document-model.json` とreview-cycle stateを更新せず停止する。`review_not_verified` は、modelを更新せず、未検証である根拠をreview-cycle stateへ記録してgateをblockedのまま返す。画面に「コメントはこのブラウザ内にのみ保存されています。Exportして退避してください」と表示されている間は、ブラウザ内だけに未同期のコメントがある。Exportして退避し、接続復旧後に同じ資料のImportで明示的に再送する。`annotations/comments.json` を直接編集・コピーして復旧してはならない。コメントが0件で人がレビュー完了を明示確認した場合だけ、次のように空レビューを確認できる。
+
+```bash
+python3 -m scripts.html_review_workbench.cli ingest-review \
+  --root <output-dir> \
+  --model <document-model.json> \
+  --confirm-empty-review
+```
+
+For review ingestion, always pass the source `document-model.json` with `--model`. `comments_document_id_mismatch` is a stop condition: do not modify the model or review state. `review_not_verified` does not modify the model, records the unverified reason in review state, and keeps the gate blocked. If the browser reports that comments are saved only in that browser, export them and use Import in the same document after the server recovers; never repair `annotations/comments.json` by hand. Use `--confirm-empty-review` only after a human explicitly confirms that an empty review is complete.
 
 回答・受領・確認依頼が必要なコメントへagent replyを書き戻す場合は、`ingest-review` の分類結果から対象thread idを確認し、同じ成果物rootへ `add-reply` を実行する。
 

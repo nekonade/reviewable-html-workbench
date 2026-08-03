@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from scripts.html_review_workbench.comment_store import CommentStoreError
 from scripts.html_review_workbench.resolution_gate import check_gate, GateResult
 
 
@@ -15,6 +16,10 @@ def _write_comments(root: Path, threads: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"schema_version": "1.0", "document_id": "doc", "comments": threads}
     path.write_text(json.dumps(payload), encoding="utf-8")
+    (root / "renderer-manifest.json").write_text(
+        json.dumps({"document": {"id": "doc"}}),
+        encoding="utf-8",
+    )
 
 
 def _make_thread(
@@ -33,13 +38,33 @@ def _make_thread(
 
 
 class CheckGateOpenTest(unittest.TestCase):
-    def test_gate_open_when_no_comments(self) -> None:
+    def test_gate_blocked_when_empty_review_is_not_confirmed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_comments(root, [])
             result = check_gate(root)
-            self.assertEqual(result.gate, "open")
+            self.assertEqual(result.gate, "blocked")
+            self.assertEqual(result.error_code, "review_not_verified")
             self.assertEqual(result.blocking_threads, [])
+
+    def test_gate_open_when_empty_review_is_explicitly_confirmed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_comments(root, [])
+            state = {
+                "document_id": "doc",
+                "review_verification": {"status": "confirmed_empty"},
+                "classifications": [],
+            }
+            (root / "annotations/review-cycle-state.json").write_text(
+                json.dumps(state),
+                encoding="utf-8",
+            )
+
+            result = check_gate(root)
+
+            self.assertEqual(result.gate, "open")
+            self.assertIsNone(result.error_code)
 
     def test_gate_open_when_all_resolved(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -72,6 +97,20 @@ class CheckGateOpenTest(unittest.TestCase):
 
 
 class CheckGateBlockedTest(unittest.TestCase):
+    def test_gate_rejects_manifest_document_id_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_comments(root, [_make_thread("cmt-1", "Fix this.")])
+            (root / "renderer-manifest.json").write_text(
+                json.dumps({"document": {"id": "other-document"}}),
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(CommentStoreError) as raised:
+                check_gate(root)
+
+            self.assertEqual(raised.exception.error_code, "comments_document_id_mismatch")
+
     def test_gate_blocked_by_unresolved_clarification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

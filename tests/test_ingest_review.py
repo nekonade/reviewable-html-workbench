@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from scripts.html_review_workbench.comment_store import CommentStoreError
 from scripts.html_review_workbench.ingest_review import (
     COMMENT_STATUS_VALUES,
     INGESTION_CLASSIFICATIONS,
@@ -193,12 +194,63 @@ class IngestReviewTest(unittest.TestCase):
 
             self.assertEqual(result.payload["gate"], {"gate": "unknown"})
 
+    def test_ingest_review_rejects_model_document_id_mismatch_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_comments(root, [_thread("cmt-action", "overview", "text", "Fix this.")])
+            model_path = root / "document-model.json"
+            model_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "document_id": "other-document",
+                        "title": "Other document",
+                        "generated_at": "2026-08-03T00:00:00+09:00",
+                        "blocks": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            comments_before = (root / "annotations/comments.json").read_bytes()
+            model_before = model_path.read_bytes()
+
+            with self.assertRaises(CommentStoreError) as raised:
+                ingest_review(root, model_path=model_path)
+
+            self.assertEqual(raised.exception.error_code, "comments_document_id_mismatch")
+            self.assertEqual((root / "annotations/comments.json").read_bytes(), comments_before)
+            self.assertEqual(model_path.read_bytes(), model_before)
+            self.assertFalse((root / "annotations/review-cycle-state.json").exists())
+
+    def test_empty_review_is_blocked_until_human_confirms_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_comments(root, [])
+
+            unconfirmed = ingest_review(root)
+            self.assertEqual(unconfirmed.payload["status"], "blocked")
+            self.assertEqual(unconfirmed.payload["error_code"], "review_not_verified")
+            self.assertEqual(
+                unconfirmed.payload["gate"],
+                {"gate": "blocked", "error_code": "review_not_verified"},
+            )
+
+            confirmed = ingest_review(root, confirm_empty_review=True)
+            self.assertEqual(confirmed.payload["status"], "ok")
+            self.assertEqual(confirmed.payload["gate"], {"gate": "open"})
+            state = json.loads((root / "annotations/review-cycle-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["review_verification"], {"status": "confirmed_empty"})
+
 
 def _write_comments(root: Path, threads: list[dict[str, object]]) -> None:
     annotations = root / "annotations"
     annotations.mkdir(parents=True)
     payload = {"schema_version": "1.0", "document_id": "minimal-design-doc", "comments": threads}
     (annotations / "comments.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    (root / "renderer-manifest.json").write_text(
+        json.dumps({"document": {"id": "minimal-design-doc"}}),
+        encoding="utf-8",
+    )
 
 
 def _thread(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,10 @@ DEFAULT_STATUS = "needs_agent_review"
 class CommentStoreError(ValueError):
     """Raised when comment data or storage configuration is invalid."""
 
+    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
 
 @dataclass(frozen=True)
 class CommentStore:
@@ -37,17 +42,48 @@ class CommentStore:
     def read(self, document_id: str) -> dict[str, Any]:
         if not self.path.is_file():
             return empty_comments(document_id)
+        payload = self._read_existing()
+        validate_comments_identity(payload, document_id)
+        return payload
+
+    def initialize(self, document_id: str) -> Path:
+        """新規作成または安全な空ファイル移行で期待IDを確立する。"""
+        if not self.path.is_file():
+            self.write(empty_comments(document_id), expected_document_id=document_id)
+            return self.path
+
+        payload = self._read_existing()
+        current_document_id = payload["document_id"]
+        comments = payload["comments"]
+        if current_document_id == document_id:
+            validate_comments_identity(payload, document_id)
+            return self.path
+        if comments:
+            raise _document_id_mismatch(document_id, current_document_id)
+
+        migrated = dict(payload)
+        migrated["document_id"] = document_id
+        self.write(migrated, expected_document_id=document_id)
+        return self.path
+
+    def write(
+        self,
+        payload: dict[str, Any],
+        *,
+        expected_document_id: str | None = None,
+    ) -> Path:
+        validate_comments_payload(payload)
+        validate_comments_identity(payload, expected_document_id or str(payload["document_id"]))
+        _write_json_atomic(self.path, payload)
+        return self.path
+
+    def _read_existing(self) -> dict[str, Any]:
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
-            raise CommentStoreError(f"comments file is invalid JSON: {self.path}") from exc
+            raise CommentStoreError("comments file is invalid JSON") from exc
         validate_comments_payload(payload)
         return payload
-
-    def write(self, payload: dict[str, Any]) -> Path:
-        validate_comments_payload(payload)
-        write_json(self.path, payload, ensure_parent=True)
-        return self.path
 
     def add_thread(
         self,
@@ -104,7 +140,7 @@ class CommentStore:
 
 
 def empty_comments(document_id: str) -> dict[str, Any]:
-    if not document_id:
+    if not isinstance(document_id, str) or not document_id:
         raise CommentStoreError("document_id is required")
     return {
         "schema_version": "1.0",
@@ -160,6 +196,81 @@ def validate_comments_payload(payload: dict[str, Any]) -> None:
     errors = validate(payload, _comments_schema())
     if errors:
         raise CommentStoreError("; ".join(f"{error.path}: {error.message}" for error in errors))
+
+
+def validate_comments_identity(payload: dict[str, Any], expected_document_id: str) -> None:
+    """親IDと全スレッドIDが期待IDに一致することを検証する。"""
+    if not isinstance(expected_document_id, str) or not expected_document_id:
+        raise CommentStoreError(
+            "expected document_id is required",
+            error_code="comments_document_id_unavailable",
+        )
+    actual_document_id = payload.get("document_id")
+    if actual_document_id != expected_document_id:
+        raise _document_id_mismatch(expected_document_id, actual_document_id)
+    for thread in payload.get("comments", []):
+        if isinstance(thread, dict) and thread.get("document_id") != expected_document_id:
+            raise _document_id_mismatch(expected_document_id, thread.get("document_id"))
+
+
+def resolve_expected_document_id(root: Path, model_path: Path | None = None) -> str:
+    """model指定時はmodel、未指定時はmanifestから正本IDを解決する。"""
+    if model_path is not None:
+        return _read_model_document_id(model_path.resolve())
+    manifest_path = root.resolve() / "renderer-manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CommentStoreError(
+            "renderer manifest does not contain a valid document_id",
+            error_code="comments_document_id_unavailable",
+        ) from exc
+    document = manifest.get("document") if isinstance(manifest, dict) else None
+    document_id = document.get("id") if isinstance(document, dict) else None
+    if not isinstance(document_id, str) or not document_id:
+        raise CommentStoreError(
+            "renderer manifest does not contain a valid document_id",
+            error_code="comments_document_id_unavailable",
+        )
+    return document_id
+
+
+def _read_model_document_id(model_path: Path) -> str:
+    try:
+        model = json.loads(model_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CommentStoreError(
+            "document model does not contain a valid document_id",
+            error_code="comments_document_id_unavailable",
+        ) from exc
+    document_id = model.get("document_id") if isinstance(model, dict) else None
+    if not isinstance(document_id, str) or not document_id:
+        raise CommentStoreError(
+            "document model does not contain a valid document_id",
+            error_code="comments_document_id_unavailable",
+        )
+    return document_id
+
+
+def _document_id_mismatch(expected: str, actual: object) -> CommentStoreError:
+    return CommentStoreError(
+        f"comments document_id mismatch: expected {expected!r}, found {actual!r}",
+        error_code="comments_document_id_mismatch",
+    )
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """同一ディレクトリ内の一時ファイルから原子的に置換する。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        write_json(temporary, payload)
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def resolve_comments_path(root: Path, comments_path: str = DEFAULT_COMMENTS_PATH) -> Path:

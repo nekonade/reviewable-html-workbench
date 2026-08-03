@@ -484,6 +484,108 @@ class PreviewServerTest(unittest.TestCase):
                 session.process.terminate()
                 session.process.wait(timeout=5)
 
+    def test_preview_server_rejects_mismatched_comment_document_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<h1>Preview</h1>", encoding="utf-8")
+            (root / "renderer-manifest.json").write_text(
+                json.dumps({"document": {"id": "example-review"}}),
+                encoding="utf-8",
+            )
+            payload = {
+                "schema_version": "1.0",
+                "document_id": "other-review",
+                "comments": [],
+            }
+
+            session = start_preview(root, "local", owner_pid=os.getpid(), idle_timeout=0)
+            try:
+                comments_url = session.url.replace("/index.html", "/annotations/comments.json")
+                request = urllib.request.Request(
+                    comments_url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="PUT",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    urllib.request.urlopen(request, timeout=5)
+
+                self.assertEqual(raised.exception.code, 409)
+                error = json.loads(raised.exception.read().decode("utf-8"))
+                self.assertEqual(error["error_code"], "comments_document_id_mismatch")
+                self.assertFalse((root / "annotations/comments.json").exists())
+
+                annotations = root / "annotations"
+                annotations.mkdir(parents=True, exist_ok=True)
+                (annotations / "comments.json").write_text(
+                    json.dumps(payload),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as get_raised:
+                    urllib.request.urlopen(comments_url, timeout=5)
+                self.assertEqual(get_raised.exception.code, 409)
+                get_error = json.loads(get_raised.exception.read().decode("utf-8"))
+                self.assertEqual(get_error["error_code"], "comments_document_id_mismatch")
+            finally:
+                self.assertIsNotNone(session.process)
+                session.process.terminate()
+                session.process.wait(timeout=5)
+
+    def test_preview_server_persists_thread_across_get_and_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<h1>Preview</h1>", encoding="utf-8")
+            (root / "renderer-manifest.json").write_text(
+                json.dumps({"document": {"id": "example-review"}}),
+                encoding="utf-8",
+            )
+            payload = {
+                "schema_version": "1.0",
+                "document_id": "example-review",
+                "comments": [
+                    {
+                        "id": "cmt-persistent",
+                        "document_id": "example-review",
+                        "block_id": "overview",
+                        "selected_text": "text",
+                        "prefix": "",
+                        "suffix": "",
+                        "comment": "Persist this comment.",
+                        "status": "needs_agent_review",
+                        "created_at": "2026-08-03T00:00:00+00:00",
+                        "replies": [],
+                    }
+                ],
+            }
+
+            first = start_preview(root, "local", owner_pid=os.getpid(), idle_timeout=0)
+            try:
+                comments_url = first.url.replace("/index.html", "/annotations/comments.json")
+                request = urllib.request.Request(
+                    comments_url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="PUT",
+                )
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                immediate = _read_json_url(comments_url)
+                self.assertEqual(immediate["comments"][0]["id"], "cmt-persistent")
+            finally:
+                self.assertIsNotNone(first.process)
+                first.process.terminate()
+                first.process.wait(timeout=5)
+
+            restarted = start_preview(root, "local", owner_pid=os.getpid(), idle_timeout=0)
+            try:
+                comments_url = restarted.url.replace("/index.html", "/annotations/comments.json")
+                restored = _read_json_url(comments_url)
+                self.assertEqual(restored["comments"][0]["id"], "cmt-persistent")
+            finally:
+                self.assertIsNotNone(restarted.process)
+                restarted.process.terminate()
+                restarted.process.wait(timeout=5)
+
     def test_document_update_post_is_no_op_until_index_content_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

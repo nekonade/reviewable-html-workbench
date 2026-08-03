@@ -13,7 +13,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from scripts.html_review_workbench.comment_store import CommentStore, CommentStoreError
+from scripts.html_review_workbench.comment_store import (
+    CommentStore,
+    CommentStoreError,
+    resolve_expected_document_id,
+)
 from scripts.html_review_workbench.image_assets import ImageAssetError, attach_image_to_model
 from scripts.html_review_workbench.ingest_review import ReviewIngestionError, ingest_review as run_ingest_review
 from scripts.html_review_workbench.model_builder import ModelBuildError, build_model_from_source
@@ -154,7 +158,10 @@ def build_model(args: argparse.Namespace) -> int:
 
 def render(args: argparse.Namespace) -> int:
     output_path = Path(args.output)
-    index_path = render_bundle(Path(args.model), output_path)
+    try:
+        index_path = render_bundle(Path(args.model), output_path)
+    except CommentStoreError as exc:
+        return _fail(exc)
     print(index_path)
     _check_render_gate(output_path)
     return 0
@@ -182,6 +189,12 @@ def _check_render_gate(output_dir: Path) -> None:
     if result is None:
         return
     if result.gate == "blocked":
+        if result.error_code == "review_not_verified":
+            print(
+                "WARNING: Resolution gate is blocked because an empty review has not been explicitly confirmed.",
+                file=sys.stderr,
+            )
+            return
         thread_ids = [t["thread_id"] for t in result.blocking_threads]
         count = len(thread_ids)
         ids_str = ", ".join(thread_ids)
@@ -273,6 +286,7 @@ def ingest_review(args: argparse.Namespace) -> int:
             state_path=args.state,
             model_path=Path(args.model) if args.model else None,
             apply_model=args.apply_model,
+            confirm_empty_review=args.confirm_empty_review,
         )
     except (CommentStoreError, ReviewIngestionError) as exc:
         return _fail(exc)
@@ -290,8 +304,7 @@ def add_reply(args: argparse.Namespace) -> int:
     root = Path(args.root)
     try:
         store = CommentStore(root, args.comments)
-        payload = store.read("document")
-        document_id = payload["document_id"]
+        document_id = resolve_expected_document_id(root)
         reply = store.add_reply(
             document_id=document_id,
             thread_id=args.thread_id,
@@ -340,11 +353,14 @@ def _publish_comment_updated(root: Path, thread_id: str) -> None:
 
 
 def check_gates(args: argparse.Namespace) -> int:
-    result = run_check_gate(
-        Path(args.root),
-        comments_path=args.comments,
-        state_path=args.state,
-    )
+    try:
+        result = run_check_gate(
+            Path(args.root),
+            comments_path=args.comments,
+            state_path=args.state,
+        )
+    except CommentStoreError as exc:
+        return _fail(exc)
     print(json.dumps(result.to_payload(), ensure_ascii=False))
     return 0
 
@@ -497,6 +513,7 @@ _COMMAND_SPECS: tuple[_CommandSpec, ...] = (
             _CommandArg("--state", kwargs={"default": "annotations/review-cycle-state.json"}),
             _CommandArg("--model"),
             _CommandArg("--apply-model", kwargs={"action": "store_true"}),
+            _CommandArg("--confirm-empty-review", kwargs={"action": "store_true"}),
         ),
         ingest_review,
     ),

@@ -18,7 +18,11 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from scripts.html_review_workbench.comment_store import CommentStore, CommentStoreError
+from scripts.html_review_workbench.comment_store import (
+    CommentStore,
+    CommentStoreError,
+    resolve_expected_document_id,
+)
 from scripts.html_review_workbench.common import pid_is_alive
 from scripts.html_review_workbench.event_bus import EventBus, format_sse
 
@@ -163,7 +167,10 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
         self.touch_activity()
         path = self._path()
         if path == self.comments_route:
-            self._send_json(self.store.read(self._document_id()))
+            try:
+                self._send_json(self.store.read(self._document_id()))
+            except CommentStoreError as exc:
+                self._send_comment_error(exc)
             return
         if path == self.events_route:
             self._handle_sse()
@@ -191,9 +198,13 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
             return
         try:
             payload = json.loads(self.rfile.read(_content_length(self)).decode("utf-8"))
-            self.store.write(payload)
-        except (json.JSONDecodeError, CommentStoreError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, CommentStoreError) as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            self.store.write(payload, expected_document_id=self._document_id())
+        except CommentStoreError as exc:
+            self._send_comment_error(exc)
             return
         source = self.headers.get("X-Comment-Source", "browser")
         self.event_bus.publish("comment_updated", {"source": source})
@@ -405,17 +416,20 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_comment_error(self, exc: CommentStoreError) -> None:
+        error_code = exc.error_code
+        status = (
+            HTTPStatus.CONFLICT
+            if error_code in {"comments_document_id_mismatch", "comments_document_id_unavailable"}
+            else HTTPStatus.BAD_REQUEST
+        )
+        payload: dict[str, object] = {"ok": False, "error": str(exc)}
+        if error_code:
+            payload["error_code"] = error_code
+        self._send_json(payload, status=status)
+
     def _document_id(self) -> str:
-        manifest_path = self.root / "renderer-manifest.json"
-        if manifest_path.is_file():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                document = manifest.get("document", {})
-                if isinstance(document, dict) and isinstance(document.get("id"), str):
-                    return document["id"]
-            except json.JSONDecodeError:
-                pass
-        return "document"
+        return resolve_expected_document_id(self.root)
 
     def _path(self) -> str:
         return urlparse(self.path).path

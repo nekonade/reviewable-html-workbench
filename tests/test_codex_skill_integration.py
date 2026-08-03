@@ -218,14 +218,17 @@ class CodexSkillIntegrationTest(unittest.TestCase):
             _run_cli("render", "--model", str(model), "--output", str(reviewable_output))
             _run_cli("validate", "--root", str(reviewable_output))
             _run_cli("preview", "--root", str(reviewable_output), "--mode", "off")
-            (reviewable_output / "annotations").mkdir()
+            (reviewable_output / "annotations").mkdir(exist_ok=True)
             shutil.copyfile(
                 ROOT / "tests/fixtures/minimal_comments.json",
                 reviewable_output / "annotations/comments.json",
             )
             _run_cli("ingest-review", "--root", str(reviewable_output))
 
-            self.assertEqual(_artifact_paths(visual_output), _artifact_paths(reviewable_output, ignore_annotations=True))
+            self.assertEqual(
+                _artifact_paths(visual_output, ignore_annotations=True),
+                _artifact_paths(reviewable_output, ignore_annotations=True),
+            )
             state = json.loads((reviewable_output / "annotations/review-cycle-state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["summary"]["total"], 1)
 

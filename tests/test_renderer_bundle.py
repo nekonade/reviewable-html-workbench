@@ -6,6 +6,7 @@ import unittest
 from html import escape
 from pathlib import Path
 
+from scripts.html_review_workbench.comment_store import CommentStore, CommentStoreError
 from scripts.html_review_workbench.diagram_planner import plan_diagrams
 from scripts.html_review_workbench.render import _render_toc, render_bundle
 from scripts.html_review_workbench.validate_bundle import validate_bundle
@@ -55,6 +56,46 @@ class RendererBundleTest(unittest.TestCase):
             self.assertEqual(manifest["review_blocks"][0]["id"], "document-header")
             self.assertEqual(manifest["review_blocks"][1]["id"], "overview")
             self.assertRegex(manifest["input"]["sha256"], r"^[0-9a-f]{64}$")
+            comments = json.loads((output_dir / "annotations/comments.json").read_text(encoding="utf-8"))
+            self.assertEqual(comments["document_id"], "minimal-design-doc")
+            self.assertEqual(comments["comments"], [])
+
+    def test_rerender_preserves_existing_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            model_path = ROOT / "tests/fixtures/minimal_document_model.json"
+            render_bundle(model_path, output_dir)
+            store = CommentStore(output_dir)
+            thread = store.add_thread(
+                document_id="minimal-design-doc",
+                block_id="overview",
+                selected_text="minimal section",
+                comment="Keep this review thread.",
+            )
+            before = store.path.read_bytes()
+
+            render_bundle(model_path, output_dir)
+
+            self.assertEqual(store.path.read_bytes(), before)
+            self.assertEqual(store.read("minimal-design-doc")["comments"][0]["id"], thread["id"])
+
+    def test_rerender_rejects_non_empty_document_id_mismatch_without_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            store = CommentStore(output_dir)
+            store.add_thread(
+                document_id="other-document",
+                block_id="overview",
+                selected_text="minimal section",
+                comment="Keep this foreign review thread.",
+            )
+            before = store.path.read_bytes()
+
+            with self.assertRaises(CommentStoreError) as raised:
+                render_bundle(ROOT / "tests/fixtures/minimal_document_model.json", output_dir)
+
+            self.assertEqual(raised.exception.error_code, "comments_document_id_mismatch")
+            self.assertEqual(store.path.read_bytes(), before)
 
     def test_render_bundle_includes_publish_elements(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

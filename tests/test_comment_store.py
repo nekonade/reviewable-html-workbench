@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,6 +87,86 @@ class CommentStoreTest(unittest.TestCase):
 
             with self.assertRaisesRegex(CommentStoreError, "status"):
                 store.write(payload)
+
+    def test_initialize_creates_comments_with_expected_document_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommentStore(Path(tmp))
+
+            store.initialize("example-review")
+
+            payload = json.loads(store.path.read_text(encoding="utf-8"))
+            self.assertEqual(payload, empty_comments("example-review"))
+
+    def test_initialize_migrates_only_empty_document_id_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommentStore(Path(tmp))
+            store.write(empty_comments("document"))
+
+            store.initialize("example-review")
+
+            payload = json.loads(store.path.read_text(encoding="utf-8"))
+            self.assertEqual(payload, empty_comments("example-review"))
+
+    def test_initialize_preserves_matching_existing_comments_exactly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommentStore(Path(tmp))
+            thread = store.add_thread(
+                document_id="example-review",
+                block_id="overview",
+                selected_text="selected text",
+                comment="Keep this comment.",
+            )
+            before = store.path.read_bytes()
+
+            store.initialize("example-review")
+
+            self.assertEqual(store.path.read_bytes(), before)
+            self.assertEqual(store.read("example-review")["comments"][0]["id"], thread["id"])
+
+    def test_initialize_rejects_non_empty_document_id_mismatch_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommentStore(Path(tmp))
+            store.add_thread(
+                document_id="old-review",
+                block_id="overview",
+                selected_text="selected text",
+                comment="Do not overwrite this comment.",
+            )
+            before = store.path.read_bytes()
+
+            with self.assertRaises(CommentStoreError) as raised:
+                store.initialize("example-review")
+
+            self.assertEqual(raised.exception.error_code, "comments_document_id_mismatch")
+            self.assertEqual(store.path.read_bytes(), before)
+
+    def test_read_rejects_thread_document_id_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommentStore(Path(tmp))
+            payload = empty_comments("example-review")
+            payload["comments"].append(
+                {
+                    "id": "cmt-wrong-document",
+                    "document_id": "other-review",
+                    "block_id": "overview",
+                    "selected_text": "selection",
+                    "prefix": "",
+                    "suffix": "",
+                    "comment": "This thread belongs elsewhere.",
+                    "status": "needs_agent_review",
+                    "created_at": "2026-08-03T00:00:00+00:00",
+                    "replies": [],
+                }
+            )
+            store.path.parent.mkdir(parents=True)
+            store.path.write_text(json.dumps(payload), encoding="utf-8")
+            before = store.path.read_bytes()
+
+            with self.assertRaises(CommentStoreError) as raised:
+                store.read("example-review")
+
+            self.assertEqual(raised.exception.error_code, "comments_document_id_mismatch")
+            self.assertEqual(store.path.read_bytes(), before)
 
 
 if __name__ == "__main__":

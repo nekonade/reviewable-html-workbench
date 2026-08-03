@@ -12,6 +12,7 @@ from scripts.html_review_workbench.comment_store import (
     CommentStore,
     CommentStoreError,
     make_reply,
+    resolve_expected_document_id,
     validate_comments_payload,
 )
 from scripts.html_review_workbench.common import (
@@ -95,10 +96,13 @@ def ingest_review(
     model_path: Path | None = None,
     apply_model: bool = False,
     agent_author: str = DEFAULT_AGENT_AUTHOR,
+    confirm_empty_review: bool = False,
 ) -> ReviewIngestionResult:
     root = root.resolve()
+    resolved_model_path = model_path.resolve() if model_path is not None else None
+    expected_document_id = resolve_expected_document_id(root, resolved_model_path)
     store = CommentStore(root, comments_path)
-    payload = store.read("document")
+    payload = store.read(expected_document_id)
     validate_comments_payload(payload)
 
     classifications: list[dict[str, Any]] = []
@@ -110,9 +114,7 @@ def ingest_review(
         classifications.append(classified)
 
     model_update_result: dict[str, Any] = {"applied": 0, "skipped": []}
-    resolved_model_path = None
-    if model_path is not None:
-        resolved_model_path = model_path.resolve()
+    if resolved_model_path is not None:
         if apply_model:
             model_update_result = apply_limited_model_updates(resolved_model_path, classifications)
             applied_reply_count = add_implementation_replies(
@@ -133,6 +135,13 @@ def ingest_review(
         classifications=classifications,
         replies_added=replies_added,
         model_updates=model_update_result,
+        review_verification=(
+            "comments_present"
+            if classifications
+            else "confirmed_empty"
+            if confirm_empty_review
+            else "not_verified"
+        ),
     )
     resolved_state_path = resolve_bundle_json_path(root, state_path)
     write_json(resolved_state_path, state, ensure_parent=True)
@@ -145,16 +154,24 @@ def ingest_review(
     else:
         gate_payload = {"gate": "unknown"}
 
+    result_payload: dict[str, Any] = {
+        "status": (
+            "blocked"
+            if gate_payload.get("error_code") == "review_not_verified"
+            else "ok"
+        ),
+        "document_id": payload["document_id"],
+        "comments_path": comments_path,
+        "state_path": state_path,
+        "summary": state["summary"],
+        "model_updates": model_update_result,
+        "gate": gate_payload,
+    }
+    if gate_payload.get("error_code") == "review_not_verified":
+        result_payload["error_code"] = "review_not_verified"
+
     return ReviewIngestionResult(
-        payload={
-            "status": "ok",
-            "document_id": payload["document_id"],
-            "comments_path": comments_path,
-            "state_path": state_path,
-            "summary": state["summary"],
-            "model_updates": model_update_result,
-            "gate": gate_payload,
-        },
+        payload=result_payload,
         comments_path=store.path,
         state_path=resolved_state_path,
         model_path=resolved_model_path,
@@ -209,6 +226,7 @@ def build_review_cycle_state(
     classifications: list[dict[str, Any]],
     replies_added: int,
     model_updates: dict[str, Any],
+    review_verification: str = "comments_present",
 ) -> dict[str, Any]:
     counts = {value: 0 for value in INGESTION_CLASSIFICATIONS}
     for item in classifications:
@@ -218,6 +236,7 @@ def build_review_cycle_state(
         "document_id": document_id,
         "comments_path": comments_path,
         "generated_at": now_iso(),
+        "review_verification": {"status": review_verification},
         "summary": {
             "total": len(classifications),
             **counts,

@@ -60,6 +60,32 @@ class AddReplyCliTest(unittest.TestCase):
             thread = _read_comments(root)["comments"][0]
             self.assertEqual(thread["replies"], [])
 
+    def test_add_reply_rejects_manifest_document_id_mismatch_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_comments(root, [_thread("cmt-1")])
+            (root / "renderer-manifest.json").write_text(
+                json.dumps({"document": {"id": "other-document"}}),
+                encoding="utf-8",
+            )
+            before = (root / "annotations/comments.json").read_bytes()
+
+            result = _run_cli(
+                "add-reply",
+                "--root",
+                str(root),
+                "--thread-id",
+                "cmt-1",
+                "--body",
+                "This must not be written.",
+                check=False,
+            )
+
+            self.assertEqual(result.returncode, 2)
+            output = json.loads(result.stdout)
+            self.assertEqual(output["error_code"], "comments_document_id_mismatch")
+            self.assertEqual((root / "annotations/comments.json").read_bytes(), before)
+
     def test_add_reply_accepts_custom_kind(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -151,6 +177,10 @@ def _write_comments(root: Path, threads: list[dict[str, object]]) -> None:
     annotations.mkdir(parents=True)
     payload = {"schema_version": "1.0", "document_id": "doc-1", "comments": threads}
     (annotations / "comments.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    (root / "renderer-manifest.json").write_text(
+        json.dumps({"document": {"id": "doc-1"}}),
+        encoding="utf-8",
+    )
 
 
 def _read_comments(root: Path) -> dict[str, object]:

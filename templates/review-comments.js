@@ -39,6 +39,7 @@
       unsyncedStatus: "このブラウザ内のみ・未同期",
       saveError: "コメントはこのブラウザ内にのみ保存されています。Exportして退避してください",
       importDocumentMismatch: "Importしたコメントの資料IDが、このレビュー画面と一致しません。",
+      commentNumberLabel: function (number) { return "本文のコメント番号 " + number; },
       reloadBtn: "リロード",
       closeBtn: "閉じる",
     },
@@ -79,6 +80,7 @@
       unsyncedStatus: "Browser only · not synchronized",
       saveError: "Comments are saved only in this browser. Export them for safekeeping.",
       importDocumentMismatch: "The imported comments belong to a different document.",
+      commentNumberLabel: function (number) { return "Document comment number " + number; },
       reloadBtn: "Reload",
       closeBtn: "Close",
     },
@@ -676,6 +678,7 @@
 
   function cardInner(thread, number) {
     const cardState = threadCardState(thread);
+    const cardNumberLabel = t.commentNumberLabel(number);
     const replies = renderReplies(thread);
     const resolvedBanner = cardState === "resolved"
       ? '<div class="cmt-resolved-by">' + t.resolvedBanner + '</div>'
@@ -693,6 +696,7 @@
       : '<button type="button" class="btn resolve" data-thread-resolve>' + t.resolveBtn + '</button>';
     return [
       '<div class="cmt-head">',
+      `  <span class="cmt-number"><span aria-hidden="true">${number}</span><span class="visually-hidden">${escapeHtml(cardNumberLabel)}</span></span>`,
       '  <div class="cmt-author"><span class="av">You</span> <span>Reviewer</span></div>',
       `  <span class="cmt-state">${escapeHtml(t.cardState[cardState])}</span>`,
       "</div>",

@@ -31,7 +31,7 @@ class ProjectLayoutTest(unittest.TestCase):
 
         version = claude["version"]
         self.assertTrue(version, "version must not be empty")
-        self.assertEqual(version, "1.22.5")
+        self.assertEqual(version, "1.22.6")
         self.assertEqual(codex["version"], version, ".codex-plugin/plugin.json")
         self.assertEqual(marketplace["metadata"]["version"], version, "marketplace metadata.version")
         self.assertEqual(marketplace["plugins"][0]["version"], version, "marketplace plugins[0].version")

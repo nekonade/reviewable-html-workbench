@@ -74,6 +74,54 @@ class ReviewCommentsJavaScriptTest(unittest.TestCase):
         self.assertIn('card.dataset.for = thread.id || ""', script)
         self.assertIn('document.querySelectorAll(".cx.is-active, .cmt.is-active")', script)
 
+    def test_comment_card_number_uses_comment_array_index_across_rerenders(self) -> None:
+        script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
+        render_block = script[script.index("function renderCommentCards") : script.index("function createCommentCard")]
+        card_inner_block = script[script.index("function cardInner") : script.index("function bindCommentCard")]
+        replace_block = script[script.index("function replaceCommentCard") : script.index("function updateThreadAnchors")]
+        position_block = script[script.index("function positionCards") : script.index("function scrollActiveCardIntoView")]
+
+        self.assertIn("state.comments.comments.forEach((thread, index) => {", render_block)
+        self.assertIn("createCommentCard(thread, index + 1)", render_block)
+        self.assertIn("const cardNumberLabel = t.commentNumberLabel(number);", card_inner_block)
+        self.assertIn(
+            '`  <span class="cmt-number"><span aria-hidden="true">${number}</span><span class="visually-hidden">${escapeHtml(cardNumberLabel)}</span></span>`,',
+            card_inner_block,
+        )
+        self.assertLess(card_inner_block.index('class="cmt-number"'), card_inner_block.index('class="cmt-author"'))
+        self.assertIn('class="cmt-state"', card_inner_block)
+        self.assertIn("state.comments.comments.findIndex((item) => item.id === thread.id)", replace_block)
+        self.assertIn("createCommentCard(thread, index + 1)", replace_block)
+        self.assertNotIn("cmt-number", position_block)
+
+    def test_comment_card_number_is_round_and_uses_anchor_state_colors(self) -> None:
+        css = (ROOT / "templates/style.css").read_text(encoding="utf-8")
+        number_block = css[css.index(".cmt-number {") : css.index("}", css.index(".cmt-number {"))]
+
+        self.assertIn("width: 26px; height: 26px; flex: 0 0 26px;", number_block)
+        self.assertIn("border-radius: 50%;", number_block)
+        self.assertIn("font-size: 10px;", number_block)
+        self.assertIn('.cmt[data-cstate="reply"] .cmt-number,', css)
+        self.assertIn('.cmt[data-cstate="resolved"] .cmt-number { color: #000; }', css)
+        self.assertIn('[data-theme="dark"] .cmt[data-cstate] .cmt-number { color: var(--surface-dark); }', css)
+        for state, color in [
+            ("open", "open"),
+            ("reply", "reply"),
+            ("resolved", "resolved"),
+        ]:
+            self.assertRegex(
+                css,
+                rf'\.cmt\[data-cstate="{state}"\] \.cmt-number\s*{{ background: var\(--{color}\); }}',
+            )
+
+    def test_comment_card_number_label_is_localized(self) -> None:
+        script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
+        ja_block = script[script.index("ja: {") : script.index("},\n    en: {")]
+        en_block = script[script.index("en: {") : script.index("},\n  });")]
+
+        self.assertIn('commentNumberLabel: function (number) { return "本文のコメント番号 " + number; },', ja_block)
+        self.assertIn('commentNumberLabel: function (number) { return "Document comment number " + number; },', en_block)
+
     def test_activation_reveals_card_in_rail_and_never_scrolls_the_document(self) -> None:
         script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
         activate_block = script[script.index("function activate") : script.index("function setActiveClasses")]

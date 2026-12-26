@@ -1,3 +1,4 @@
-# OCRの事前確認
+# reviewable-html-workbench の事前確認
 
-リポジトリ直下で `bash scripts/human-test/keepassxc-netfs-smb-check-local-rehearsal.sh` を実行します。実装候補の有無だけを報告し、画面操作、画像送信、認証情報の取得は行いません。画面上の確認は [手順書](keepassxc-netfs-smb-check.md) に従います。
+設定済みの作業環境で `bash scripts/human-test/keepassxc-netfs-smb-check-local-rehearsal.sh` だけを実行してください。
+追加操作、判断、修正、調査、ファイル編集は行わず、証跡ディレクトリのパスと終了コードだけを報告してください。

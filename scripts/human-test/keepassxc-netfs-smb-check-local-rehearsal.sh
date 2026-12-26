@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
-# ローカルのソースだけを確認する。外部通信や資格情報の取得は行わない。
 set -eu
+[[ $# == 0 ]] || exit 2
 cd "$(dirname "$0")/../.."
-test -s docs/test-manual/keepassxc-netfs-smb-check.md
-if git grep -qi -w ocr -- scripts/html_review_workbench; then
-  echo 'OCR関連の記述あり。画面と利用条件は別途確認してください。'
-else
-  rc=$?
-  [ "$rc" -eq 1 ] || exit "$rc"
-  echo '対象外候補。プレビュー実装にOCRの記述がありません。'
-fi
+: "${SMB_CHECK_RUNNER:?承認済みの共通実行スクリプトを指定してください}"
+[[ "$SMB_CHECK_RUNNER" = /* && -f "$SMB_CHECK_RUNNER" && ! -L "$SMB_CHECK_RUNNER" ]] || exit 2
+exec python3 -I -B "$SMB_CHECK_RUNNER" "reviewable-html-workbench"

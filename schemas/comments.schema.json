@@ -44,8 +44,7 @@
             "minLength": 1
           },
           "selected_text": {
-            "type": "string",
-            "minLength": 1
+            "type": "string"
           },
           "prefix": {
             "type": "string"
@@ -73,12 +72,143 @@
                   }
                 },
                 "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "offset",
+                  "unit"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "position"
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "ブラウザDOMのString.length / sliceと同じUTF-16 code unit offset。Python側で文字数へ変換しない。"
+                  },
+                  "unit": {
+                    "const": "utf16-code-unit"
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "image_id"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "image"
+                  },
+                  "image_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                  }
+                },
+                "additionalProperties": false
               }
             ]
           },
+          "image_review": {
+            "type": "object",
+            "required": [
+              "image_id",
+              "relative_path",
+              "extension"
+            ],
+            "properties": {
+              "image_id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+              },
+              "relative_path": {
+                "type": "string",
+                "minLength": 1
+              },
+              "extension": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9]{1,8}$"
+              }
+            },
+            "additionalProperties": false
+          },
+          "draft": {
+            "type": "boolean"
+          },
           "comment": {
-            "type": "string",
-            "minLength": 1
+            "type": "string"
+          },
+          "choice_response": {
+            "type": "object",
+            "required": [
+              "request_id",
+              "question",
+              "selection_mode",
+              "options",
+              "selected_option_ids"
+            ],
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+              },
+              "question": {
+                "type": "string",
+                "minLength": 1
+              },
+              "selection_mode": {
+                "type": "string",
+                "enum": [
+                  "single",
+                  "multiple"
+                ]
+              },
+              "options": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "label"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                    },
+                    "label": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "description": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "selected_option_ids": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "additionalProperties": false
           },
           "status": {
             "type": "string",

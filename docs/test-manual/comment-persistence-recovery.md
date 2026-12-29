@@ -2,7 +2,7 @@
 
 ## このテストで確認すること
 
-コメントの親IDと各スレッドIDが資料modelと一致して永続化され、保存不能時はブラウザ内だけの未同期状態が明示されることを確認します。今回の復旧入力 `/Users/iris/Downloads/comments.json` は読み込み専用で扱い、移動・上書き・削除をしません。
+コメントの親IDと各スレッドIDが資料modelと一致して永続化され、保存不能時はブラウザ内だけの未同期状態が明示されることを確認します。今回の復旧入力 `~/Downloads/comments.json` は読み込み専用で扱い、移動・上書き・削除をしません。
 
 ## 作業者が判断すること
 
@@ -20,7 +20,7 @@
 
 1. v1.22.5以降のフォーク版プラグインを利用します。
 2. `document-model.json`、`renderer-manifest.json`、`index.html` を含む対象bundleを用意します。
-3. 復旧確認をする場合は、`/Users/iris/Downloads/comments.json` を変更せずに残します。
+3. 復旧確認をする場合は、`~/Downloads/comments.json` を変更せずに残します。
 
 ## 標準手順
 
@@ -30,7 +30,7 @@
 4. 通信を復旧し、同じページのImportで手順3のExportを選びます。「保存済み」となった後に再読み込みし、コメントが残ることを確認します。
 5. IDが違う、または `document_id` が無いJSONをImportし、拒否メッセージが表示され、現在のコメントが変わらないことを確認します。
 6. modelを指定して `ingest-review` を実行します。不一致では明確に失敗し、state・modelを変更しないことを確認します。コメント0件なら `review_not_verified` と `gate: blocked` を確認します。人が空レビュー完了を判断した場合だけ `--confirm-empty-review` を実行します。
-7. 今回の7件を復旧する場合は、空の不一致bundleを手順1で移行後、同じレビュー画面で `/Users/iris/Downloads/comments.json` をImportします。再読み込み後に7件を確認し、`ingest-review --model <document-model.json>` を実行します。
+7. 今回の7件を復旧する場合は、空の不一致bundleを手順1で移行後、同じレビュー画面で `~/Downloads/comments.json` をImportします。再読み込み後に7件を確認し、`ingest-review --model <document-model.json>` を実行します。
 
 ## OKの見え方
 
@@ -42,7 +42,7 @@
 ## NGのときにAIへ渡すもの
 
 - 失敗した手順番号、画面のスクリーンショット、ブラウザ名とバージョン。
-- preview / ingest-review のJSON出力（LAN URLのtokenは伏せる）。
+- preview / ingest-review のJSON出力（端末・セッション資格情報は記録しない）。
 - ExportしたJSONの `document_id` とコメント数だけ。内容そのものは貼らないでください。
 - rehearsalが出力したevidenceディレクトリの絶対パス。
 

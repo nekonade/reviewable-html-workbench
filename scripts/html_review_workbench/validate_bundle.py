@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -114,6 +116,8 @@ def _validate_manifest(manifest: dict[str, object], root: Path, html: str, error
         else:
             errors.append("manifest outputs.images must be a list")
 
+    _validate_image_asset_manifest(manifest, root, html, errors)
+
     review_blocks = manifest.get("review_blocks")
     if not isinstance(review_blocks, list) or not review_blocks:
         errors.append("manifest review_blocks must be a non-empty list")
@@ -129,6 +133,69 @@ def _validate_manifest(manifest: dict[str, object], root: Path, html: str, error
             continue
         if f'data-review-block="{block_id}"' not in html:
             errors.append(f"review block missing from HTML: {block_id}")
+
+
+def _validate_image_asset_manifest(
+    manifest: dict[str, object], root: Path, html: str, errors: list[str]
+) -> None:
+    """image_idから解決するsource表をbundle検証でも固定する。"""
+    records = manifest.get("image_assets", [])
+    if not isinstance(records, list):
+        errors.append("manifest image_assets must be a list")
+        return
+    output_images = manifest.get("outputs", {})
+    output_paths = (
+        {item for item in output_images.get("images", []) if isinstance(item, str)}
+        if isinstance(output_images, dict) and isinstance(output_images.get("images", []), list)
+        else set()
+    )
+    seen_ids: set[str] = set()
+    seen_paths: set[str] = set()
+    for record in records:
+        if not isinstance(record, dict):
+            errors.append("manifest image_assets entries must be objects")
+            continue
+        image_id = record.get("image_id")
+        relative = record.get("path")
+        extension = record.get("extension")
+        mime = record.get("mime")
+        if not all(isinstance(value, str) and value for value in (image_id, relative, extension, mime)):
+            errors.append("manifest image asset has invalid fields")
+            continue
+        if image_id in seen_ids:
+            errors.append(f"manifest image asset id duplicated: {image_id}")
+        if relative in seen_paths:
+            errors.append(f"manifest image asset path duplicated: {relative}")
+        seen_ids.add(image_id)
+        seen_paths.add(relative)
+        candidate = Path(relative)
+        if candidate.is_absolute() or ".." in candidate.parts or candidate.parts[:2] != ("assets", "images"):
+            errors.append(f"manifest image asset path is unsafe: {relative}")
+            continue
+        if candidate.suffix.lower().lstrip(".") != extension.lower():
+            errors.append(f"manifest image asset extension mismatch: {relative}")
+        target = root / candidate
+        try:
+            if any((root.joinpath(*candidate.parts[:index])).is_symlink() for index in range(1, len(candidate.parts) + 1)):
+                errors.append(f"manifest image asset symlink: {relative}")
+                continue
+            metadata = os.lstat(target)
+        except OSError:
+            errors.append(f"manifest image asset missing: {relative}")
+            continue
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_uid != os.getuid():
+            errors.append(f"manifest image asset identity is unsafe: {relative}")
+        if relative not in output_paths:
+            errors.append(f"manifest image asset is not in outputs.images: {relative}")
+        if f'src="{relative}"' not in html:
+            errors.append(f"manifest image asset not referenced from HTML: {relative}")
+    image_dir = root / "assets" / "images"
+    if image_dir.is_dir():
+        for candidate in image_dir.rglob("*"):
+            if candidate.is_file() and not candidate.is_symlink():
+                relative = candidate.relative_to(root).as_posix()
+                if relative not in seen_paths:
+                    errors.append(f"unregistered image asset present: {relative}")
 
 
 def _validate_input_model(manifest: dict[str, object], errors: list[str]) -> None:

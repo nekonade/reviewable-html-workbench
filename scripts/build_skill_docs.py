@@ -85,6 +85,8 @@ TARGETS = (
             "html-style-classes",
             "html-design-guidance",
             "html-interactive-controls",
+            "review-requests",
+            "image-review-ocr",
             "mermaid-kinds",
             "repo-root-resolution",
             "cli-commands-core",
@@ -106,7 +108,7 @@ TARGETS = (
             ),
             "tailscale_sandbox_fallback_ja": (
                 "標準previewは `--mode` を省略し、plugin rootの `preview-settings.json` にある "
-                "`default_preview_mode` を使う。既定の `lan` で `bind_not_permitted` が出た場合は、"
+                "`default_preview_mode` を使う。既定の `local` で `bind_not_permitted` が出た場合は、"
                 "同じ省略モードのコマンドだけを承認済みのsandbox外実行として再試行する。"
                 "`0.0.0.0`、独自server、静的HTMLへの切替は行わない。\n\n"
                 "ユーザーが明示的に `--mode auto` を選び、Codex sandbox内で `tailscale ip -4` の読み取りに失敗する場合は、"
@@ -128,6 +130,8 @@ TARGETS = (
             "html-style-classes",
             "html-design-guidance",
             "html-interactive-controls",
+            "review-requests",
+            "image-review-ocr",
             "mermaid-kinds",
             "repo-root-resolution",
             "cli-commands-core",
@@ -155,7 +159,7 @@ TARGETS = (
             ),
             "tailscale_sandbox_fallback_ja": (
                 "標準previewは `--mode` を省略し、plugin rootの `preview-settings.json` にある "
-                "`default_preview_mode` を使う。既定の `lan` で `bind_not_permitted` が出た場合は、"
+                "`default_preview_mode` を使う。既定の `local` で `bind_not_permitted` が出た場合は、"
                 "同じ省略モードのコマンドだけを承認済みのsandbox外実行として再試行する。"
                 "`0.0.0.0`、独自server、静的HTMLへの切替は行わない。\n\n"
                 "ユーザーが明示的に `--mode auto` を選び、Codex sandbox内で `tailscale ip -4` の読み取りに失敗する場合は、"

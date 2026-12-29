@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import unittest
@@ -7,7 +8,7 @@ from pathlib import Path
 
 import tomllib
 
-from scripts.html_review_workbench import cli
+from scripts.html_review_workbench import __version__, cli
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +32,9 @@ class ProjectLayoutTest(unittest.TestCase):
 
         version = claude["version"]
         self.assertTrue(version, "version must not be empty")
-        self.assertEqual(version, "1.22.9")
+        import re as _re_v5
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$", "version must be semver")
+        self.assertEqual(__version__, version, "scripts/html_review_workbench.__version__")
         self.assertEqual(codex["version"], version, ".codex-plugin/plugin.json")
         self.assertEqual(marketplace["metadata"]["version"], version, "marketplace metadata.version")
         self.assertEqual(marketplace["plugins"][0]["version"], version, "marketplace plugins[0].version")
@@ -164,6 +167,16 @@ class ProjectLayoutTest(unittest.TestCase):
 
     def test_cli_module_exists(self) -> None:
         self.assertTrue((ROOT / "scripts" / "html_review_workbench" / "cli.py").exists())
+
+    def test_public_checkout_has_no_tracked_private_settings(self) -> None:
+        import subprocess
+        if not (ROOT / ".git").exists():
+            self.skipTest("Git checkout only")
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "--", "project-info.toml", "docs/security/registries"],
+            cwd=ROOT,
+        )
+        self.assertEqual(tracked, b"")
 
     def test_cli_subcommand_contract_is_stable(self) -> None:
         self.assertEqual(

@@ -4,9 +4,13 @@
 
 ### 書ける範囲
 
-- `html` block の中に `<script>` を inline で書ける。`onclick=` 等の inline event handler も使える。
-- 外部 host からの読み込みは `check-model` が error にする (`<script src="…">` と `<link rel="stylesheet" href="https://…">` の両方)。bundle が手元で完結する性質を保つため。図表の描画ライブラリが要る場合は Mermaid の `diagram` block を使う。
-- 部品の見た目は既存の class (`rate` / `tag-yes` / `num` 等) と揃える。inline `style` の直書きは最小限にする。
+- `<script>` または `onclick=` 等の inline event handler を含む `html` block は、document model の `metadata.trusted_html: true` を**明示**した場合だけ書ける。未指定の既定値は `false` であり、`check-model` と `render` の両方が拒否する。
+- `trusted_html: true` は同一originで実行される特権コード境界である。レビュー済みでリポジトリ内に作成した静的な操作部品だけに使い、ユーザー入力、外部文書、Webから取得したHTMLをそのまま入れてはならない。
+- 外部 host からの読み込みは `check-model` がerrorにする。`<script src>`、entity化・protocol-relative・改行混入・backslashを含む`<link rel="stylesheet">`、`<style>@import url(...)</style>`、style属性や`@font-face`のCSS `url()`外部参照を拒否し、bundleをself-containedに保つ。CSS `url()`は`data:image/*`またはbundle内の安全な相対path（先頭`/`なし、`..`なし、backslashなし、schemeなし）だけを許可する。link stylesheetは安全な相対pathだけを許可し、`data:`も拒否する。`file:`, `ftp:`, `blob:`, `http(s):`、unknown scheme、絶対path、親directory参照は拒否する。trusted_htmlの有無にかかわらずstyle block/style属性のCSS backslash escape（例: `u\\72l(...)`）は禁止する。安全なinline styleの通常記法は許可する。図表の描画ライブラリが要る場合はMermaidの`diagram` blockを使う。
+- 未trusted (`trusted_html` 未指定または `false`) の `href` / `xlink:href` / `action` / `formaction` に `javascript:` scheme を書かない。HTML entity、大小文字、先頭の制御文字・HTML whitespaceを正規化した後も fail-closed で拒否する。`https:`, 相対URL、`mailto:` などの通常リンクは許可される。
+- `img/src`・`srcset`・`lowsrc`、video/audio/source/trackの`src`・`srcset`・`poster`、embed/object/iframeの`src`/`data`、SVG `feImage href`/`xlink:href`、legacy `background`、linkの`href`/`imagesrcset`（relを問わない）などresource URL消費属性も同じallowlistで検査する。`data:image/*`または安全なbundle内相対pathだけを許可し、entity/C0/HTML whitespace、backslash、scheme、絶対path、`..`を使った外部取得はtrusted_htmlでも拒否する。
+- SVGのpresentation属性（`fill` / `filter` / `mask` / `clip-path`等）に含まれる`url(...)`も同じallowlistで検査する。fragment (`url(#id)`) と安全なbundle内相対pathだけを許可し、外部origin、entity/C0/改行混入、protocol-relativeはtrusted_htmlでも拒否する。CSS backslash escape（例: `u\\72l(...)`）もtrusted_htmlの有無にかかわらず禁止する。`<base>`は相対URLの解決先を変更するためtrusted_htmlでも常に禁止する。
+- LAN previewはCSPで外部接続・埋め込み・form送信を制限するが、`trusted_html` を信用境界の代替にしてはならない。部品の見た目は既存の class (`rate` / `tag-yes` / `num` 等) と揃える。inline `style` の直書きは最小限にする。
 
 ### 触った結果を保存する
 

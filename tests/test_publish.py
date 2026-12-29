@@ -8,10 +8,51 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.html_review_workbench.publish import PublishError, publish_bundle
+from scripts.html_review_workbench.publish import PublishError, _embed_single_image, publish_bundle
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE_DIR = ROOT / "templates"
+
+
+def _create_bundle_with_image_review(bundle_dir: Path) -> None:
+    """画像レビュー記録を含むバンドルを作成する。"""
+    _create_minimal_bundle(bundle_dir)
+    annotations = bundle_dir / "annotations"
+    annotations.mkdir(parents=True, exist_ok=True)
+    image_reviews = annotations / "image-reviews"
+    image_reviews.mkdir(parents=True, exist_ok=True)
+    (image_reviews / "img_abc123.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+    (annotations / "comments.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "document_id": "test-doc",
+                "comments": [
+                    {
+                        "id": "cmt-image-1",
+                        "document_id": "test-doc",
+                        "block_id": "image-block",
+                        "selected_text": "",
+                        "prefix": "",
+                        "suffix": "",
+                        "anchor": {"kind": "image", "image_id": "img-block-1"},
+                        "image_review": {
+                            "image_id": "img-block-1",
+                            "relative_path": "annotations/image-reviews/img_abc123.png",
+                            "extension": "png",
+                        },
+                        "comment": "この画像の色を調整してください",
+                        "status": "needs_agent_review",
+                        "draft": False,
+                        "created_at": "2026-08-19T00:00:00+00:00",
+                        "replies": [],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
 
 
 def _create_minimal_bundle(bundle_dir: Path) -> None:
@@ -146,6 +187,50 @@ class TestPublishBundle(unittest.TestCase):
         # script タグがないこと
         self.assertNotIn("<script", body_content)
 
+    def test_publish_removes_real_choice_metadata_and_position_marker(self) -> None:
+        index_path = self.bundle_dir / "index.html"
+        html = index_path.read_text(encoding="utf-8")
+        html = html.replace(
+            "                  <p>Hello world</p>\n",
+            '                  <p>Hello <button class="cx review-position-marker" '
+            'data-position-marker="" data-comment="LEAK_MARKER"><span class="cx-num">4</span>'
+            "</button>world</p>\n",
+        )
+        html = html.replace(
+            '  <script src="assets/review-comments.js?v=test"></script>\n',
+            '  <script id="reviewRequestsData">'
+            '{"question":"LEAK_QUESTION","choice_response":"LEAK_CHOICE"}'
+            "</script>\n"
+            '  <script src="assets/review-comments.js?v=test"></script>\n',
+        )
+        index_path.write_text(html, encoding="utf-8")
+
+        publish_bundle(self.bundle_dir, self.output_dir)
+        content = (self.output_dir / "index.html").read_text(encoding="utf-8")
+
+        self.assertIn("Hello world", content)
+        for secret in [
+            "LEAK_QUESTION",
+            "LEAK_CHOICE",
+            "LEAK_MARKER",
+            "reviewRequestsData",
+            "data-position-marker",
+        ]:
+            self.assertNotIn(secret, content)
+
+    def test_publish_preserves_authored_keyboard_controls(self) -> None:
+        index_path = self.bundle_dir / "index.html"
+        html = index_path.read_text(encoding="utf-8").replace(
+            "                  <p>Hello world</p>\n",
+            '                  <p>Hello <button id="content-control" tabindex="0">world</button></p>\n',
+        )
+        index_path.write_text(html, encoding="utf-8")
+
+        publish_bundle(self.bundle_dir, self.output_dir)
+        content = (self.output_dir / "index.html").read_text(encoding="utf-8")
+
+        self.assertIn('<button id="content-control" tabindex="0">world</button>', content)
+
     def test_output_is_single_file(self) -> None:
         publish_bundle(self.bundle_dir, self.output_dir)
         files = list(self.output_dir.iterdir())
@@ -227,6 +312,70 @@ class TestPublishBundle(unittest.TestCase):
 
         content = (self.output_dir / "index.html").read_text(encoding="utf-8")
         self.assertNotIn("/*! Diagram zoom test */", content)
+
+    def test_publish_embeds_image_review_record(self) -> None:
+        _create_bundle_with_image_review(self.bundle_dir)
+
+        publish_bundle(self.bundle_dir, self.output_dir)
+
+        content = (self.output_dir / "index.html").read_text(encoding="utf-8")
+        self.assertIn("画像レビュー記録", content)
+        self.assertIn("annotations/image-reviews/img_abc123.png", content)
+        self.assertIn("この画像の色を調整してください", content)
+        self.assertIn("data:image/png;base64,", content)
+
+    def test_publish_skips_draft_image_reviews(self) -> None:
+        _create_bundle_with_image_review(self.bundle_dir)
+        comments_path = self.bundle_dir / "annotations" / "comments.json"
+        payload = json.loads(comments_path.read_text(encoding="utf-8"))
+        payload["comments"][0]["draft"] = True
+        payload["comments"][0]["comment"] = ""
+        comments_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+        publish_bundle(self.bundle_dir, self.output_dir)
+
+        content = (self.output_dir / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("画像レビュー記録", content)
+
+    def test_embed_single_image_rejects_path_traversal(self) -> None:
+        """bundle root 外へのパストラバーサルは data URI 化しない。"""
+        outside = self.bundle_dir.parent / "secret.png"
+        outside.write_bytes(b"\x89PNG\r\n\x1a\n" + b"1" * 16)
+        thumb = _embed_single_image(self.bundle_dir, "../secret.png")
+        self.assertEqual(thumb, "")
+
+    def test_embed_single_image_rejects_absolute_path(self) -> None:
+        """絶対パスは data URI 化しない。"""
+        thumb = _embed_single_image(self.bundle_dir, str(self.bundle_dir / "assets" / "style.css"))
+        self.assertEqual(thumb, "")
+
+    def test_embed_single_image_rejects_outside_image_reviews_dir(self) -> None:
+        """annotations/image-reviews/ 配下以外のファイルは data URI 化しない。"""
+        annotations = self.bundle_dir / "annotations"
+        annotations.mkdir(parents=True, exist_ok=True)
+        (annotations / "comments.json").write_text("{}", encoding="utf-8")
+        thumb = _embed_single_image(self.bundle_dir, "annotations/comments.json")
+        self.assertEqual(thumb, "")
+
+    def test_embed_single_image_rejects_symlink(self) -> None:
+        """symlink 経由のファイルは data URI 化しない。"""
+        outside = self.bundle_dir.parent / "secret.png"
+        outside.write_bytes(b"\x89PNG\r\n\x1a\n" + b"1" * 16)
+        annotations = self.bundle_dir / "annotations"
+        image_reviews = annotations / "image-reviews"
+        image_reviews.mkdir(parents=True, exist_ok=True)
+        (image_reviews / "link.png").symlink_to(outside)
+        thumb = _embed_single_image(self.bundle_dir, "annotations/image-reviews/link.png")
+        self.assertEqual(thumb, "")
+
+    def test_embed_single_image_embeds_valid_review_copy(self) -> None:
+        """正しい画像レビューコピーは data URI として内包される。"""
+        annotations = self.bundle_dir / "annotations"
+        image_reviews = annotations / "image-reviews"
+        image_reviews.mkdir(parents=True, exist_ok=True)
+        (image_reviews / "img_ok.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"2" * 16)
+        thumb = _embed_single_image(self.bundle_dir, "annotations/image-reviews/img_ok.png")
+        self.assertIn("data:image/png;base64,", thumb)
 
 
 if __name__ == "__main__":

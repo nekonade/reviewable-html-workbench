@@ -78,6 +78,14 @@
     return String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   }
 
+  function stripReviewRuntimeMarkup(html) {
+    return String(html)
+      .replace(/<script\b[^>]*(?:id=["']reviewRequestsData["']|data-review-runtime)[^>]*>[\s\S]*?<\/script>/gi, "")
+      .replace(/<button\b[^>]*(?:data-position-marker|class=["'][^"']*review-position-marker[^"']*["'])[^>]*>[\s\S]*?<\/button>/gi, "")
+      .replace(/\sdata-position-marker(?:=["'][^"']*["'])?/gi, "")
+      .replace(/\sdata-review-requests=["'][^"']*["']/gi, "");
+  }
+
   async function embedImages(container) {
     var imgs = container.querySelectorAll("img[src]");
     var promises = Array.prototype.map.call(imgs, function(img) {
@@ -146,6 +154,7 @@
     }
     const clone = shell.cloneNode(true);
 
+    clone.querySelectorAll(".review-position-marker, [data-position-marker], #reviewRequestsData").forEach((node) => node.remove());
     clone.querySelectorAll(".toc, .cmt-rail, .doc-status, .byline, .cx-num").forEach((node) => node.remove());
 
     clone.querySelectorAll(".cx").forEach((element) => {
@@ -169,6 +178,7 @@
       node.removeAttribute("data-review-block");
       node.removeAttribute("data-review-required");
       node.removeAttribute("data-block-type");
+      node.removeAttribute("tabindex");
     });
 
     clone.querySelectorAll(".review-comment-highlight").forEach((element) => {
@@ -208,6 +218,7 @@
     const css = await collectCSS();
     const publishOverrides = await fetchAssetText("assets/publish-overrides.css") || DEFAULT_PUBLISH_OVERRIDES;
     const mermaidScripts = await collectMermaidScripts(clone);
+    const publishedShell = stripReviewRuntimeMarkup(clone.outerHTML);
     const html =
       "<!DOCTYPE html>\n<html lang=\"" + docLang + "\" data-density=\"" + density + "\">\n" +
       "<head>\n<meta charset=\"utf-8\">\n" +
@@ -227,7 +238,7 @@
       "</head>\n" +
       "<body class=\"is-published\">\n" +
       "<main class=\"canvas" + (isFocus ? " is-focus" : "") + "\">\n" +
-      clone.outerHTML + "\n</main>\n</body>\n</html>\n";
+      publishedShell + "\n</main>\n</body>\n</html>\n";
     return { html, title };
   }
 
@@ -259,6 +270,7 @@
     escapeHtml,
     fetchAssetText,
     slugify,
+    stripReviewRuntimeMarkup,
     toast,
   });
 })();

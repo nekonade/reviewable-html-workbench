@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.0",
+  "document_id": "review-position-choice-human-test",
+  "title": "位置コメント・選択肢コメント Human Test",
+  "summary": "位置指定、単一選択、複数選択、通常コメントへの切替を確認する資料です。",
+  "generated_at": "2026-08-09T00:00:00+09:00",
+  "review_settings": {
+    "enabled": true,
+    "mode": "review-server"
+  },
+  "blocks": [
+    {
+      "id": "review-scenarios",
+      "type": "html",
+      "heading_level": 2,
+      "title": "レビュー対象",
+      "content": "<p>一つ目の判断対象です。</p><p>この段落の前後をクリックして、改行位置のコメントを試します。</p><p>複数候補の判断対象です。</p>",
+      "review_required": true,
+      "review_requests": [
+        {
+          "id": "single-direction",
+          "target": {
+            "text": "一つ目の判断対象です。"
+          },
+          "question": "一つ目はどの方向で仕上げますか？",
+          "selection_mode": "single",
+          "options": [
+            {
+              "id": "keep",
+              "label": "現案を維持",
+              "description": "文章を変更しません。"
+            },
+            {
+              "id": "soften",
+              "label": "柔らかく修正",
+              "description": "意味を保ったまま語調を調整します。"
+            }
+          ]
+        },
+        {
+          "id": "multiple-details",
+          "target": {
+            "text": "複数候補の判断対象です。"
+          },
+          "question": "追加したい要素をすべて選んでください。",
+          "selection_mode": "multiple",
+          "options": [
+            {
+              "id": "example",
+              "label": "具体例",
+              "description": "短い例を一つ追加します。"
+            },
+            {
+              "id": "diagram",
+              "label": "図解",
+              "description": "関係を図で補います。"
+            },
+            {
+              "id": "caution",
+              "label": "注意点",
+              "description": "誤解しやすい点を補足します。"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

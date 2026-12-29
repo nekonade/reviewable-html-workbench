@@ -3,11 +3,29 @@
 from __future__ import annotations
 
 import http.client
+import hashlib
+import ipaddress
 import json
 import signal
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlparse
+
+
+def _reject_lan_http_url(server_url: str) -> None:
+    """LAN previewへ資格情報なしのagent HTTP接続を作らない。"""
+    try:
+        host = urlparse(server_url).hostname
+        address = ipaddress.ip_address(host) if host else None
+    except ValueError:
+        address = None
+    if address is not None and address in ipaddress.ip_network("10.0.0.0/8"):
+        raise ValueError("LAN preview agent HTTP transport is disabled")
+    if address is not None and address in ipaddress.ip_network("172.16.0.0/12"):
+        raise ValueError("LAN preview agent HTTP transport is disabled")
+    if address is not None and address in ipaddress.ip_network("192.168.0.0/16"):
+        raise ValueError("LAN preview agent HTTP transport is disabled")
 
 
 def _check_gate_status(root: Path) -> dict[str, object] | None:
@@ -23,9 +41,9 @@ def _check_gate_status(root: Path) -> dict[str, object] | None:
 def run_watch(
     server_url: str,
     root: Path | None = None,
-    auth_token: str | None = None,
 ) -> int:
     """Connect to the preview server SSE endpoint and print events to stdout."""
+    _reject_lan_http_url(server_url)
     parsed = urlparse(server_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 80
@@ -37,10 +55,6 @@ def run_watch(
         try:
             conn = http.client.HTTPConnection(host, port, timeout=90)
             headers = {"Accept": "text/event-stream", "Last-Event-ID": last_event_id}
-            if auth_token is not None:
-                from scripts.html_review_workbench.preview_server import LAN_TOKEN_HEADER_NAME
-
-                headers[LAN_TOKEN_HEADER_NAME] = auth_token
             conn.request(
                 "GET",
                 "/events",
@@ -113,18 +127,18 @@ def _comment_event_output(
     return output
 
 
-def send_notify(server_url: str, message: str = "", auth_token: str | None = None) -> int:
+def send_notify(server_url: str, message: str = "") -> int:
     """index.html の実変更を確認し、必要な場合だけ更新イベントを配信する。"""
     try:
+        _reject_lan_http_url(server_url)
         result = post_event(
             server_url,
             "document_updated",
             {"message": message},
-            auth_token=auth_token,
         )
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get("ok") else 2
-    except (ConnectionRefusedError, ConnectionResetError, OSError) as exc:
+    except (ConnectionRefusedError, ConnectionResetError, OSError, ValueError) as exc:
         print(json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False))
         return 2
 
@@ -133,10 +147,9 @@ def post_event(
     server_url: str,
     event_type: str,
     data: dict[str, object] | None = None,
-    *,
-    auth_token: str | None = None,
 ) -> dict[str, object]:
     """POST an event payload to the preview server and return the JSON response."""
+    _reject_lan_http_url(server_url)
     parsed = urlparse(server_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 80
@@ -149,10 +162,6 @@ def post_event(
     try:
         conn = http.client.HTTPConnection(host, port, timeout=10)
         headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
-        if auth_token is not None:
-            from scripts.html_review_workbench.preview_server import LAN_TOKEN_HEADER_NAME
-
-            headers[LAN_TOKEN_HEADER_NAME] = auth_token
         conn.request(
             "POST",
             "/events",
@@ -164,3 +173,80 @@ def post_event(
     finally:
         if conn is not None:
             conn.close()
+
+
+def _file_signature(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _local_comment_event(
+    root: Path,
+    previous_signature: str | None,
+) -> tuple[str | None, dict[str, object] | None]:
+    """ローカルcomments.jsonの差分を既存のcomment event形式へ投影する。"""
+    signature = _file_signature(root / "annotations" / "comments.json")
+    if signature == previous_signature:
+        return signature, None
+    output = _comment_event_output(
+        "comment_updated",
+        signature or "local-missing",
+        {"source": "file_watcher"},
+        root,
+    )
+    return signature, output
+
+
+def run_local_watch(
+    root: Path,
+    *,
+    max_iterations: int | None = None,
+    poll_interval: float = 2.0,
+    sleep_fn: object = time.sleep,
+    output: object = sys.stdout,
+) -> int:
+    """LAN session用のローカルcomments.json監視。HTTP/SSEへ接続しない。"""
+    root = root.resolve()
+    previous = _file_signature(root / "annotations" / "comments.json")
+    iterations = 0
+    while max_iterations is None or iterations < max_iterations:
+        if poll_interval > 0:
+            sleep_fn(poll_interval)  # type: ignore[operator]
+        previous, event = _local_comment_event(root, previous)
+        if event is not None:
+            print(json.dumps(event, ensure_ascii=False), flush=True, file=output)  # type: ignore[arg-type]
+        iterations += 1
+    return 0
+
+
+_LOCAL_DOCUMENT_REVISIONS: dict[Path, str | None] = {}
+
+
+def send_local_notify(root: Path, message: str = "") -> int:
+    """LAN session用のローカルindex revision判定。ブラウザへのHTTP通知は行わない。"""
+    del message
+    root = root.resolve()
+    revision = _file_signature(root / "index.html")
+    previous = _LOCAL_DOCUMENT_REVISIONS.get(root, revision)
+    _LOCAL_DOCUMENT_REVISIONS[root] = revision
+    if revision is None:
+        payload = {
+            "ok": True,
+            "event_type": "document_updated",
+            "changed": False,
+            "reason": "document_unavailable",
+            "revision": None,
+        }
+    else:
+        changed = revision != previous
+        payload = {
+            "ok": True,
+            "event_type": "document_updated",
+            "changed": changed,
+            "reason": "document_changed" if changed else "document_not_changed",
+            "revision": revision,
+        }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import mimetypes
 import shutil
 from html import escape
 from pathlib import Path
@@ -23,6 +24,9 @@ from scripts.html_review_workbench.common import (
 from scripts.html_review_workbench.diagram_planner import PlannedDiagram, plan_diagrams, write_diagram_sources
 from scripts.html_review_workbench.palette import palette_style_block, validate_palette
 from scripts.html_review_workbench.render_blocks import _render_block
+from scripts.html_review_workbench.review_requests import review_requests_json, validate_document_review_requests
+from scripts.html_review_workbench.model_quality import check_model_quality
+from scripts.html_review_workbench.schema_validation import validate
 
 
 ROOT = REPO_ROOT
@@ -33,11 +37,24 @@ MERMAID_JS_PATH = ROOT / "templates" / "assets" / "mermaid.min.js"
 DIAGRAM_ZOOM_JS_PATH = ROOT / "templates" / "assets" / "diagram-zoom.js"
 TASK_CHECKLIST_JS_PATH = ROOT / "templates" / "assets" / "task-checklist.js"
 INTERACTIVE_STATE_JS_PATH = ROOT / "templates" / "assets" / "interactive-state.js"
+DOCUMENT_MODEL_SCHEMA_PATH = ROOT / "schemas" / "document-model.schema.json"
 
 
 def render_bundle(model_path: Path, output_dir: Path) -> Path:
     model_bytes = model_path.read_bytes()
     model = json.loads(model_bytes.decode("utf-8"))
+
+    quality = check_model_quality(model_path)
+    if not quality.ok:
+        raise ValueError("document model quality validation failed: " + "; ".join(quality.errors))
+
+    model_schema = json.loads(DOCUMENT_MODEL_SCHEMA_PATH.read_text(encoding="utf-8"))
+    schema_errors = validate(model, model_schema)
+    request_errors = validate_document_review_requests(model)
+    if schema_errors or request_errors:
+        messages = [f"{error.path}: {error.message}" for error in schema_errors]
+        messages.extend(request_errors)
+        raise ValueError("document model validation failed: " + "; ".join(messages))
 
     CommentStore(output_dir).initialize(resolve_expected_document_id(output_dir, model_path))
 
@@ -81,6 +98,7 @@ def render_bundle(model_path: Path, output_dir: Path) -> Path:
             "mermaid_head": _render_mermaid_head(rendered_at) if has_rendered_mermaid else "",
             "body": body_html,
             "toc": _render_toc(model["blocks"]),
+            "review_requests_json": review_requests_json(model),
         }
     )
 
@@ -128,6 +146,16 @@ def render_bundle(model_path: Path, output_dir: Path) -> Path:
             "diagrams": diagram_outputs,
             "images": list(image_outputs.values()),
         },
+        # image review APIはclient pathではなく、この承認済みimage_id表だけを参照する。
+        "image_assets": [
+            {
+                "image_id": image_id,
+                "path": relative_path,
+                "extension": Path(relative_path).suffix.lower().lstrip("."),
+                "mime": mimetypes.guess_type(relative_path)[0] or "application/octet-stream",
+            }
+            for image_id, relative_path in sorted(image_outputs.items())
+        ],
         "diagrams": [diagram.to_manifest() for diagram in diagrams.values()],
         "review_blocks": review_blocks,
     }
@@ -323,6 +351,7 @@ def _render_blocks(
                 "id": block_id,
                 "type": block_type,
                 "review_required": review_required,
+                **_review_block_request_metadata(block),
                 **_review_block_diagram_metadata(diagrams.get(block_id)),
             }
         )
@@ -371,3 +400,10 @@ def _review_block_diagram_metadata(diagram: PlannedDiagram | None) -> dict[str, 
         "diagram_kind": diagram.kind,
         "diagram_source": diagram.relative_path,
     }
+
+
+def _review_block_request_metadata(block: dict[str, Any]) -> dict[str, object]:
+    requests = block.get("review_requests")
+    if not isinstance(requests, list) or not requests:
+        return {}
+    return {"review_requests": requests}

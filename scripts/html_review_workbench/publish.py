@@ -8,6 +8,7 @@ renderer が出力する HTML は構造が既知のため、stdlib の文字列�
 from __future__ import annotations
 
 import base64
+import json
 import mimetypes
 import re
 from html import escape
@@ -20,6 +21,10 @@ from scripts.html_review_workbench.common import (
     PUBLISH_OVERRIDES_CSS_PATH,
     REPO_ROOT,
     TASK_CHECKLIST_JS_PATH,
+)
+from scripts.html_review_workbench.image_review import (
+    ALLOWED_IMAGE_EXTENSIONS,
+    IMAGE_REVIEWS_DIR,
 )
 
 ROOT = REPO_ROOT
@@ -68,6 +73,7 @@ def publish_bundle(root: Path, output: Path) -> dict[str, Any]:
     article = _strip_review_attrs(article)
     article = _strip_review_elements(article)
     article = _embed_images(article, root)
+    review_record = _build_review_record(root)
     mermaid_script = _inline_mermaid_script(source_html, article, root)
     checklist_script = _inline_checklist_script(article, root)
     interactive_state_script = _inline_interactive_state_script(article, root)
@@ -84,6 +90,7 @@ def publish_bundle(root: Path, output: Path) -> dict[str, Any]:
         css=css,
         publish_overrides=publish_overrides,
         article=article,
+        review_record=review_record,
         is_focus=is_focus,
         mermaid_script=mermaid_script,
         checklist_script=checklist_script,
@@ -116,7 +123,12 @@ def _extract_article(html: str) -> str:
 
 def _strip_review_attrs(html: str) -> str:
     """レビュー用 data 属性を除去する。"""
-    for attr in ("data-review-block", "data-review-required", "data-block-type"):
+    html = re.sub(
+        r'(<(?:section|header)\b(?=[^>]*\bdata-review-block=)[^>]*)\s+tabindex="0"',
+        r"\1",
+        html,
+    )
+    for attr in ("data-review-block", "data-review-required", "data-block-type", "data-review-requests"):
         html = re.sub(rf'\s+{attr}="[^"]*"', "", html)
     return html
 
@@ -132,6 +144,18 @@ def _strip_review_elements(html: str) -> str:
     )
     html = re.sub(
         r'<span class="doc-status[^"]*">.*?</span>', "", html, flags=re.DOTALL
+    )
+    html = re.sub(
+        r'<button[^>]*(?:class="[^"]*review-position-marker[^"]*"|data-position-marker(?:="[^"]*")?)[^>]*>.*?</button>',
+        "",
+        html,
+        flags=re.DOTALL,
+    )
+    html = re.sub(
+        r'<script[^>]*(?:id="reviewRequestsData"|data-review-runtime)[^>]*>.*?</script>',
+        "",
+        html,
+        flags=re.DOTALL,
     )
     return html
 
@@ -153,6 +177,88 @@ def _embed_images(html: str, root: Path) -> str:
         return f'src="data:{mime};base64,{data}"'
 
     return re.sub(r'src="([^"]*)"', _replace, html)
+
+
+def _build_review_record(root: Path) -> str:
+    """画像レビュー記録を data URI 内包のHTMLとして組み立てる。
+
+    単体HTMLでもレビュー記録を読めるよう、画像レビューのサムネイル・相対パス・
+    本文を公開HTMLへ含める。コメントUIは除去されるため、ここで記録だけを残す。
+    """
+    comments_path = root / "annotations" / "comments.json"
+    if not comments_path.is_file():
+        return ""
+    try:
+        payload = json.loads(comments_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    comments = payload.get("comments") if isinstance(payload, dict) else None
+    if not isinstance(comments, list):
+        return ""
+    image_reviews = [
+        thread
+        for thread in comments
+        if isinstance(thread, dict)
+        and isinstance(thread.get("image_review"), dict)
+        and thread.get("draft") is not True
+    ]
+    if not image_reviews:
+        return ""
+    rows: list[str] = []
+    for thread in image_reviews:
+        review = thread["image_review"]
+        relative_path = review.get("relative_path", "")
+        comment = thread.get("comment", "")
+        thumb = _embed_single_image(root, relative_path)
+        rows.append(
+            "<tr>"
+            f"<td>{thumb}</td>"
+            f"<td><code>{escape(relative_path)}</code></td>"
+            f"<td>{escape(comment)}</td>"
+            "</tr>"
+        )
+    return (
+        '<section class="review-record" aria-label="画像レビュー記録">'
+        "<h2>画像レビュー記録</h2>"
+        "<table>"
+        "<thead><tr><th>画像</th><th>パス</th><th>コメント</th></tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody>"
+        "</table>"
+        "</section>"
+    )
+
+
+def _embed_single_image(root: Path, relative_path: str) -> str:
+    """画像レビューコピーを data URI として内包する。
+
+    bundle root 内の annotations/image-reviews/ 配下に限定し、パストラバーサル・
+    絶対パス・symlink・非画像拡張子は拒否する。
+    """
+    root = root.resolve()
+    candidate = Path(relative_path)
+    if candidate.is_absolute() or any(part == ".." for part in candidate.parts):
+        return ""
+    raw_path = root / candidate
+    if raw_path.is_symlink():
+        return ""
+    img_path = raw_path.resolve()
+    try:
+        img_path.relative_to(root)
+    except ValueError:
+        return ""
+    try:
+        img_path.relative_to(root / IMAGE_REVIEWS_DIR)
+    except ValueError:
+        return ""
+    if not img_path.is_file():
+        return ""
+    if img_path.suffix.lower().lstrip(".") not in ALLOWED_IMAGE_EXTENSIONS:
+        return ""
+    mime, _ = mimetypes.guess_type(str(img_path))
+    if not mime:
+        mime = "application/octet-stream"
+    data = base64.b64encode(img_path.read_bytes()).decode("ascii")
+    return f'<img src="data:{mime};base64,{data}" alt="画像レビュー" loading="lazy">'
 
 
 def _inline_mermaid_script(source_html: str, article: str, root: Path) -> str:
@@ -247,6 +353,7 @@ def _assemble(
     css: str,
     publish_overrides: str,
     article: str,
+    review_record: str = "",
     is_focus: bool,
     mermaid_script: str = "",
     checklist_script: str = "",
@@ -283,6 +390,7 @@ def _assemble(
         f'<main class="canvas{focus_class}">\n'
         f'<div class="doc-shell">\n<div class="doc-grid">\n'
         f"{article}\n"
+        f"{review_record}\n"
         f"</div>\n</div>\n"
         f"</main>\n"
         f"{checklist_script}"

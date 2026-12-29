@@ -6,6 +6,12 @@
 
 A Claude Code / Codex CLI plugin that lets you review agent-generated HTML documents with inline comments — and have the agent read those comments, reply, and improve the document in the next iteration.
 
+**OCR deployment:** This public build has no trusted broker installation configured.
+Image review and manual comments work without broker credentials. Broker-backed
+OCR requires a separately reviewed deployment with pinned executables and an
+approved runtime manifest. Environment variables alone cannot enable it.
+
+
 This repository is the `nekonade` fork of
 [`u-ichi/reviewable-html-workbench`](https://github.com/u-ichi/reviewable-html-workbench).
 Its marketplace, plugin, and skill namespace use the independent
@@ -39,7 +45,7 @@ The plugin includes three skills. `visual-html-renderer` creates reviewable visu
 - **Publish & Download**: switch to a clean reading view with no review UI, then download a single self-contained HTML file with all CSS and images embedded. The exported file auto-detects OS light/dark theme.
 - **Document Model**: schema-driven document input for predictable HTML generation.
 - **HTML Rendering**: produces `index.html`, copied assets, and `renderer-manifest.json`.
-- **Private Preview Sharing**: the bundled `preview-settings.json` defaults previews to authenticated `lan` sharing on the same trusted private LAN. Explicit `auto`, `tailscale`, `local`, `lan`, or `off` mode overrides it. `0.0.0.0` bind is rejected.
+- **Private Preview Sharing**: the bundled `preview-settings.json` defaults to `local` on this device. Explicit `auto`, `tailscale`, `local`, `lan`, or `off` mode overrides it. `0.0.0.0` bind is rejected.
 - **Dark/Light Theme**: UI support for theme switching in rendered review documents.
 - **Diagram + Image Support**: stores Mermaid sources, renders fallback diagrams, and attaches generated image assets to document model blocks.
 
@@ -137,7 +143,9 @@ The agent creates the document, validates it, starts a session-scoped preview, a
 
 Open the preview URL. Select text or images, add comments where the issue appears, and keep the review context inside the document instead of scattering it across chat messages.
 
-The bundled `preview-settings.json` starts previews as LAN previews by default. On the same trusted private Wi-Fi/LAN, the agent returns one or more tokenized `share_urls`; open one once and the server stores an `HttpOnly` session cookie before immediately removing the token from the address bar. LAN mode listens only on detected active RFC1918 addresses, never `0.0.0.0`. Explicit `--mode local|auto|tailscale|lan|off` overrides the setting; LAN is HTTP, not HTTPS.
+The bundled `preview-settings.json` starts UI-only previews on this device by default. Every returned LAN `share_url` is token-free. An unapproved browser sees only an access-request page; its browser-generated device credential is approved or rejected by a Human through the CLI and is stored only as a hash in the owner-only runtime SQLite registry. A trusted browser remains valid for 90 days by default, while each preview has a separate session cookie. LAN mode listens only on detected active RFC1918 addresses, never `0.0.0.0`. Explicit `--mode local|auto|tailscale|lan|off` overrides the setting; LAN is HTTP, not HTTPS.
+
+An `html` block is data by default. Inline scripts and event handlers require the document-level `metadata.trusted_html: true` boundary and must be reviewed repository-authored code; never pass user or external HTML through that boundary. Authenticated previews also set a restrictive same-origin CSP as defense in depth.
 
 ### 3. Let the agent answer comments
 
@@ -213,7 +221,9 @@ The workbench is schema-driven:
 
 These schemas define the rendered document model, persisted review comments, and preview session metadata.
 
-When `--mode` is omitted, `preview-settings.json` selects authenticated `lan` mode. An explicit `--mode local|auto|tailscale|lan|off` overrides that default. LAN output includes `binds` and tokenized `share_urls`; the persisted session manifest contains only clean, token-free base URLs. If a sandbox returns `bind_not_permitted`, retry the same selected mode in an approved socket-capable environment rather than switching modes implicitly.
+When `--mode` is omitted, `preview-settings.json` selects `local` mode. An explicit `--mode local|auto|tailscale|lan|off` overrides that default. LAN output includes `binds` and token-free `share_urls`; the persisted session manifest contains no browser credential. Use `access-requests list` to show pending requests, and run `approve` or `reject` with `--user-approved` only after a Human chooses the request. If a sandbox returns `bind_not_permitted`, retry the same selected mode in an approved socket-capable environment rather than switching modes implicitly.
+
+HTTP previewの「コピー&レビュー」は、検証済み `preview-settings.json` の `image_editor_app` でレビューコピーを開きます。「画像を開く」も同じコピーと起動条件を使います。`--disable-image-editor-launch`、または非loopback待受・LAN sessionの共有経路で `allow_shared_viewer_execution=false` の場合は起動を抑止し、理由を表示します。設定不正はコピー前に拒否し、起動失敗時はコピーと下書きを保持して警告を表示します。自動テストでは起動をモック化するか明示的に抑止します。実際にCSPで画像が開き、保存した描画がレビューへ戻ることは [Human Test](docs/test-manual/image-review-and-ocr.md) で確認します。
 
 ## Development
 
@@ -317,7 +327,7 @@ HTMLでプレビューして
 
 agent が返した preview URL をブラウザで開きます。本文や画像を選択して、修正してほしい箇所にコメントします。チャットではなく HTML 上にコメントを残すことで、指摘箇所と文脈が失われません。
 
-標準previewは `preview-settings.json` によりLAN共有になります。信頼できるWi-Fi／有線LAN上のスマホには、agentが返す `share_urls` を開きます。URLを最初に開くと認証cookieを設定して、アドレスバーからtokenを除去します。待受先は検出したRFC1918の個別IPだけで、`0.0.0.0` は使いません。明示的な `--mode local|auto|tailscale|lan|off` は共有設定より優先します。
+初期設定ではこの端末だけでプレビューできます。`--mode lan` でLAN共有を選択できます。`share_urls` は常に資格情報を含みません。未承認ブラウザには申請画面だけが表示され、HumanがCLIで明示承認した端末だけが閲覧できます。端末承認は既定90日、previewごとのCookieはsession IDごとに分離されます。待受先は検出したRFC1918の個別IPだけで、`0.0.0.0` は使いません。明示的な `--mode local|auto|tailscale|lan|off` は共有設定より優先します。
 
 ### 3. コメントを agent に確認・返信させる
 

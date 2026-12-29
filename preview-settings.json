@@ -1,4 +1,10 @@
 {
-  "schema_version": "1.0",
-  "default_preview_mode": "lan"
+  "schema_version": "1.2",
+  "default_preview_mode": "local",
+  "image_editor_app": "CLIP STUDIO PAINT.app",
+  "gemini_model": "gemini-3.7-flash",
+  "allow_shared_viewer_execution": false,
+  "secret_broker_profile": "reviewable-html-workbench",
+  "trusted_browser_ttl_days": 90,
+  "access_request_ttl_minutes": 10
 }

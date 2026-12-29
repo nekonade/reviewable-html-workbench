@@ -81,6 +81,19 @@ class PluginDevSwitchTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("claude plugin", result.stderr)
 
+    def test_explicit_codex_target_switches_when_claude_is_not_installed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            _make_codex_cache(home, "1.8.0")
+
+            result = _run(home, "dev", "codex")
+
+            self.assertIn("codex: switched to dev", result.stdout)
+            self.assertNotIn("claude:", result.stdout)
+            dev_entry = _codex_dev_entry(home)
+            self.assertTrue(dev_entry.is_dir())
+            self.assertEqual((dev_entry / "skills").resolve(), ROOT / "skills")
+
     def test_status_migrates_legacy_bak_out_of_codex_version_scan_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

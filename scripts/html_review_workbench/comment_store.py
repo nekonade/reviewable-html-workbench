@@ -15,6 +15,7 @@ from scripts.html_review_workbench.common import (
     resolve_bundle_json_path as _resolve_bundle_json_path,
     write_json,
 )
+from scripts.html_review_workbench.image_review import IMAGE_REVIEWS_DIR
 from scripts.html_review_workbench.schema_validation import validate
 
 
@@ -112,6 +113,34 @@ class CommentStore:
         self.write(payload)
         return thread
 
+    def add_image_review(
+        self,
+        *,
+        document_id: str,
+        block_id: str,
+        image_id: str,
+        relative_path: str,
+        extension: str,
+        comment: str = "",
+        status: str = DEFAULT_STATUS,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        """画像レビュー用の下書きスレッドを追加する。"""
+        payload = self.read(document_id)
+        thread = make_image_review_thread(
+            document_id=document_id,
+            block_id=block_id,
+            image_id=image_id,
+            relative_path=relative_path,
+            extension=extension,
+            comment=comment,
+            status=status,
+            created_at=created_at,
+        )
+        payload["comments"].append(thread)
+        self.write(payload)
+        return thread
+
     def add_reply(
         self,
         *,
@@ -176,6 +205,41 @@ def make_thread(
     return payload
 
 
+def make_image_review_thread(
+    *,
+    document_id: str,
+    block_id: str,
+    image_id: str,
+    relative_path: str,
+    extension: str,
+    comment: str = "",
+    status: str = DEFAULT_STATUS,
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """画像レビュー用の下書きスレッドを作る。"""
+    payload = {
+        "id": f"cmt_{_new_id()}",
+        "document_id": document_id,
+        "block_id": block_id,
+        "selected_text": "",
+        "prefix": "",
+        "suffix": "",
+        "anchor": {"kind": "image", "image_id": image_id},
+        "image_review": {
+            "image_id": image_id,
+            "relative_path": relative_path,
+            "extension": extension,
+        },
+        "comment": comment,
+        "status": status,
+        "draft": True,
+        "created_at": created_at or now_iso(),
+        "replies": [],
+    }
+    validate_comments_payload({"schema_version": "1.0", "document_id": document_id, "comments": [payload]})
+    return payload
+
+
 def make_reply(*, author: str, role: str, kind: str, body: str, created_at: str | None = None) -> dict[str, Any]:
     payload = {
         "id": f"reply_{_new_id()}",
@@ -196,6 +260,116 @@ def validate_comments_payload(payload: dict[str, Any]) -> None:
     errors = validate(payload, _comments_schema())
     if errors:
         raise CommentStoreError("; ".join(f"{error.path}: {error.message}" for error in errors))
+    semantic_errors = _validate_comment_semantics(payload)
+    if semantic_errors:
+        raise CommentStoreError("; ".join(semantic_errors))
+
+
+def _validate_comment_semantics(payload: dict[str, Any]) -> list[str]:
+    """JSON Schemaだけでは表しにくいanchor種別と選択肢の整合性を検証する。"""
+    errors: list[str] = []
+    comments = payload.get("comments")
+    if not isinstance(comments, list):
+        return errors
+    for index, thread in enumerate(comments):
+        if not isinstance(thread, dict):
+            continue
+        path = f"$.comments[{index}]"
+        selected_text = thread.get("selected_text")
+        comment = thread.get("comment")
+        anchor = thread.get("anchor")
+        is_position = isinstance(anchor, dict) and anchor.get("kind") == "position"
+        is_image = isinstance(anchor, dict) and anchor.get("kind") == "image"
+        choice = thread.get("choice_response")
+        image_review = thread.get("image_review")
+        is_draft = thread.get("draft") is True
+
+        if is_position:
+            if selected_text != "":
+                errors.append(f"{path}.selected_text: position comments must use an empty selected_text")
+            if not isinstance(thread.get("prefix"), str) or not isinstance(thread.get("suffix"), str):
+                errors.append(f"{path}: position comments require prefix and suffix context strings")
+            if choice is not None:
+                errors.append(f"{path}.choice_response: position comments cannot contain a choice response")
+            if image_review is not None:
+                errors.append(f"{path}.image_review: position comments cannot contain an image review")
+        elif is_image:
+            if selected_text != "":
+                errors.append(f"{path}.selected_text: image comments must use an empty selected_text")
+            if choice is not None:
+                errors.append(f"{path}.choice_response: image comments cannot contain a choice response")
+            if not isinstance(image_review, dict):
+                errors.append(f"{path}.image_review: image comments require an image_review object")
+            else:
+                image_id = image_review.get("image_id")
+                anchor_image_id = anchor.get("image_id") if isinstance(anchor, dict) else None
+                if image_id != anchor_image_id:
+                    errors.append(f"{path}.image_review.image_id: must match anchor.image_id")
+                if not isinstance(image_review.get("relative_path"), str) or not image_review.get("relative_path"):
+                    errors.append(f"{path}.image_review.relative_path: is required")
+                else:
+                    relative_path = image_review["relative_path"]
+                    candidate = Path(relative_path)
+                    if candidate.is_absolute() or any(part == ".." for part in candidate.parts):
+                        errors.append(
+                            f"{path}.image_review.relative_path: must be a relative path without parent traversal"
+                        )
+                    else:
+                        review_dir = Path(IMAGE_REVIEWS_DIR)
+                        try:
+                            candidate.relative_to(review_dir)
+                        except ValueError:
+                            errors.append(
+                                f"{path}.image_review.relative_path: must stay under {IMAGE_REVIEWS_DIR}/"
+                            )
+                if not isinstance(image_review.get("extension"), str) or not image_review.get("extension"):
+                    errors.append(f"{path}.image_review.extension: is required")
+            if not is_draft and (not isinstance(comment, str) or not comment.strip()):
+                errors.append(f"{path}.comment: a saved image review requires a comment body")
+        elif not isinstance(selected_text, str) or not selected_text:
+            errors.append(f"{path}.selected_text: range and block comments require selected text")
+
+        if isinstance(anchor, dict) and not is_position:
+            start = anchor.get("start")
+            end = anchor.get("end")
+            if isinstance(start, int) and isinstance(end, int) and end <= start:
+                errors.append(f"{path}.anchor: range anchor end must be greater than start")
+
+        if choice is None and not is_image:
+            if not isinstance(comment, str) or not comment.strip():
+                errors.append(f"{path}.comment: a normal comment body is required")
+            continue
+        if not isinstance(choice, dict):
+            continue
+
+        options = choice.get("options")
+        selected_ids = choice.get("selected_option_ids")
+        selection_mode = choice.get("selection_mode")
+        if not isinstance(options, list) or not isinstance(selected_ids, list):
+            continue
+        option_ids: list[str] = []
+        for option_index, option in enumerate(options):
+            if not isinstance(option, dict):
+                continue
+            option_id = option.get("id")
+            if isinstance(option_id, str):
+                if option_id in option_ids:
+                    errors.append(
+                        f"{path}.choice_response.options[{option_index}].id: duplicate option id {option_id!r}"
+                    )
+                option_ids.append(option_id)
+        if len(selected_ids) != len(set(item for item in selected_ids if isinstance(item, str))):
+            errors.append(f"{path}.choice_response.selected_option_ids: duplicate selections are not allowed")
+        unknown_ids = [item for item in selected_ids if item not in option_ids]
+        if unknown_ids:
+            errors.append(
+                f"{path}.choice_response.selected_option_ids: unknown option ids {unknown_ids!r}"
+            )
+        if selection_mode == "single" and len(selected_ids) != 1:
+            errors.append(f"{path}.choice_response.selected_option_ids: single choice requires exactly one selection")
+        if selection_mode == "multiple" and not selected_ids:
+            errors.append(f"{path}.choice_response.selected_option_ids: multiple choice requires at least one selection")
+    return errors
 
 
 def validate_comments_identity(payload: dict[str, Any], expected_document_id: str) -> None:

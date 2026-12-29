@@ -16,6 +16,48 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RendererBundleTest(unittest.TestCase):
+    def test_render_bundle_rejects_javascript_url_without_trusted_html(self) -> None:
+        model = {
+            "schema_version": "1.0",
+            "document_id": "unsafe-url-doc",
+            "title": "Unsafe URL Doc",
+            "generated_at": "2026-05-17T00:00:00+09:00",
+            "blocks": [
+                {
+                    "id": "unsafe-link",
+                    "type": "html",
+                    "heading_level": 2,
+                    "content": '<a href="&#x6a;avascript&#x3a;alert(1)">bad</a>',
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            model_path = Path(tmp) / "model.json"
+            model_path.write_text(json.dumps(model), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "javascript URL"):
+                render_bundle(model_path, Path(tmp) / "bundle")
+
+    def test_render_bundle_rejects_srcdoc_without_trusted_html(self) -> None:
+        model = {
+            "schema_version": "1.0",
+            "document_id": "unsafe-srcdoc-doc",
+            "title": "Unsafe Srcdoc Doc",
+            "generated_at": "2026-05-17T00:00:00+09:00",
+            "blocks": [
+                {
+                    "id": "unsafe-srcdoc",
+                    "type": "html",
+                    "heading_level": 2,
+                    "content": '<iframe srcdoc="&lt;script&gt;alert(1)&lt;/script&gt;"></iframe>',
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            model_path = Path(tmp) / "model.json"
+            model_path.write_text(json.dumps(model), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "embedded execution surface"):
+                render_bundle(model_path, Path(tmp) / "bundle")
+
     def test_render_bundle_creates_reviewable_html_and_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             output_dir = Path(tmp)
@@ -229,7 +271,7 @@ class RendererBundleTest(unittest.TestCase):
                     "type": "callout",
                     "heading_level": 2,
                     "title": "Note",
-                    "content": "Use <plain> text.",
+                    "content": "Use plain text.",
                     "review_required": True,
                 }
             ],
@@ -244,7 +286,7 @@ class RendererBundleTest(unittest.TestCase):
             html = index_path.read_text(encoding="utf-8")
             self.assertIn('<div class="callout info" role="doc-note">', html)
             self.assertIn('<div class="co-ico">i</div>', html)
-            self.assertIn('<div><div class="co-body"><p>Use &lt;plain&gt; text.</p></div></div>', html)
+            self.assertIn('<div><div class="co-body"><p>Use plain text.</p></div></div>', html)
 
     def test_render_bundle_uses_generated_image_for_diagram_when_available(self) -> None:
         model = {

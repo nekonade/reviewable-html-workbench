@@ -29,13 +29,14 @@ SLIDER_HTML = (
 )
 
 
-def _write_model(model_path: Path, *, content: str) -> None:
+def _write_model(model_path: Path, *, content: str, trusted_html: bool = False) -> None:
     model = {
         "schema_version": "1.0",
         "document_id": "interactive-test",
         "title": "操作部品の検証",
         "summary": "操作部品と状態保存の組み込みを検証する。",
         "generated_at": "2026-07-30T00:00:00+09:00",
+        "metadata": {"trusted_html": trusted_html},
         "review_settings": {"enabled": True, "mode": "review-server"},
         "blocks": [
             {
@@ -98,7 +99,7 @@ class InteractiveRenderTest(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             model_path = Path(tmp) / "model.json"
-            _write_model(model_path, content=SLIDER_HTML)
+            _write_model(model_path, content=SLIDER_HTML, trusted_html=True)
             out = Path(tmp) / "out"
             render_bundle(model_path, out)
 
@@ -113,7 +114,7 @@ class InteractiveRenderTest(unittest.TestCase):
         """html block の inline script が escape されずそのまま残ること。"""
         with tempfile.TemporaryDirectory() as tmp:
             model_path = Path(tmp) / "model.json"
-            _write_model(model_path, content=SLIDER_HTML)
+            _write_model(model_path, content=SLIDER_HTML, trusted_html=True)
             out = Path(tmp) / "out"
             render_bundle(model_path, out)
 
@@ -127,7 +128,7 @@ class InteractivePublishTest(unittest.TestCase):
     def test_publish_inlines_helper_when_state_is_used(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             model_path = Path(tmp) / "model.json"
-            _write_model(model_path, content=SLIDER_HTML)
+            _write_model(model_path, content=SLIDER_HTML, trusted_html=True)
             out = Path(tmp) / "out"
             render_bundle(model_path, out)
             published = Path(tmp) / "published"

@@ -184,7 +184,7 @@ class CodexSkillIntegrationTest(unittest.TestCase):
         self.assertIn("python3 -m scripts.html_review_workbench.cli plan-preview", plan_preview)
         self.assertIn("plan-preview --payload - --ttl 1800", plan_preview)
         self.assertIn("`preview-settings.json`", plan_preview)
-        self.assertIn("既定の認証付きLAN", plan_preview)
+        self.assertIn("既定のローカル", plan_preview)
         self.assertIn("`--mode local|auto|tailscale|lan`", plan_preview)
         self.assertIn("`preview_config_invalid`", plan_preview)
         self.assertIn("Plan preview: http://<private-lan-ip>:<port>/index.html", plan_preview)

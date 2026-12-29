@@ -20,6 +20,17 @@ def validate(instance: Any, schema: dict[str, Any]) -> list[ValidationError]:
 
 
 def _validate_value(value: Any, schema: dict[str, Any], path: str, errors: list[ValidationError]) -> None:
+    one_of = schema.get("oneOf")
+    if isinstance(one_of, list):
+        matches = sum(
+            1
+            for subschema in one_of
+            if isinstance(subschema, dict) and not validate(value, subschema)
+        )
+        if matches != 1:
+            errors.append(ValidationError(path, f"expected exactly one oneOf match, found {matches}"))
+        return
+
     all_of = schema.get("allOf")
     if isinstance(all_of, list):
         for subschema in all_of:
@@ -51,6 +62,9 @@ def _validate_value(value: Any, schema: dict[str, Any], path: str, errors: list[
         min_length = schema.get("minLength")
         if isinstance(min_length, int) and len(value) < min_length:
             errors.append(ValidationError(path, f"expected length >= {min_length}"))
+        max_length = schema.get("maxLength")
+        if isinstance(max_length, int) and len(value) > max_length:
+            errors.append(ValidationError(path, f"expected length <= {max_length}"))
         pattern = schema.get("pattern")
         if isinstance(pattern, str) and re.search(pattern, value) is None:
             errors.append(ValidationError(path, f"expected pattern {pattern!r}"))
@@ -67,6 +81,13 @@ def _validate_value(value: Any, schema: dict[str, Any], path: str, errors: list[
         min_items = schema.get("minItems")
         if isinstance(min_items, int) and len(value) < min_items:
             errors.append(ValidationError(path, f"expected at least {min_items} items"))
+        max_items = schema.get("maxItems")
+        if isinstance(max_items, int) and len(value) > max_items:
+            errors.append(ValidationError(path, f"expected at most {max_items} items"))
+        if schema.get("uniqueItems") is True:
+            for index, item in enumerate(value):
+                if any(item == previous for previous in value[:index]):
+                    errors.append(ValidationError(f"{path}[{index}]", "expected unique items"))
         item_schema = schema.get("items")
         if isinstance(item_schema, dict):
             for index, item in enumerate(value):

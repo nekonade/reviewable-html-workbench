@@ -5,12 +5,10 @@ from __future__ import annotations
 import json
 import argparse
 import os
-import secrets
 import re
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import uuid
 from dataclasses import dataclass
@@ -43,9 +41,14 @@ from scripts.html_review_workbench.preview_runtime import (
 PreviewMode = Literal["auto", "tailscale", "local", "lan"]
 ResolvedMode = Literal["tailscale", "local", "lan"]
 DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
-LAN_TOKEN_QUERY_NAME = "rhw_access_token"
-LAN_TOKEN_HEADER_NAME = "X-Review-Token"
 SESSION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_BROKER_FD_ENV_NAMES = (
+    "SECRET_BROKER_ATTESTATION_FD",
+    "SECRET_BROKER_API_KEY_FD",
+    "SECRET_BROKER_ATTESTATION_KEY_FD",
+    # サーバー孫プロセスからBroker実体を検証するための固定entrypoint FD。
+    "SECRET_BROKER_ENTRYPOINT_FD",
+)
 
 
 @dataclass(frozen=True)
@@ -67,7 +70,6 @@ class PreviewSession:
     idle_timeout: float
     binds: tuple[str, ...]
     share_urls: tuple[str, ...]
-    auth_token_path: str | None
     process: subprocess.Popen[bytes] | None
 
     def to_payload(self) -> dict[str, object]:
@@ -98,8 +100,7 @@ class PreviewSession:
         payload.pop("manifest")
         payload.pop("stop_command")
         if self.mode == "lan":
-            payload["url"] = _clean_url(self.url)
-            payload["share_urls"] = [_clean_url(url) for url in self.share_urls]
+            payload["share_urls"] = list(self.share_urls)
         return payload
 
 
@@ -191,6 +192,53 @@ def _wait_for_ready_signal(
             process.stdout.close()
 
 
+def _broker_inherited_fds(environ: dict[str, str] | None = None) -> tuple[int, ...]:
+    """Broker childのcapability/API key/entrypoint FDを次のserver childへ渡す。"""
+    values = os.environ if environ is None else environ
+    if "SECRET_BROKER_ATTESTATION_SECRET_FD" in values:
+        raise PreviewConfigurationError("Legacy Broker attestation secret FD is rejected")
+    descriptors: set[int] = set()
+    for name in _BROKER_FD_ENV_NAMES:
+        raw = values.get(name)
+        if raw is None:
+            continue
+        if not raw.isdecimal():
+            raise PreviewConfigurationError("Broker capability FD is invalid")
+        descriptor = int(raw, 10)
+        if descriptor < 3:
+            raise PreviewConfigurationError("Broker capability FD is invalid")
+        try:
+            os.fstat(descriptor)
+        except OSError as exc:
+            raise PreviewConfigurationError("Broker capability FD is unavailable") from exc
+        descriptors.add(descriptor)
+    return tuple(sorted(descriptors))
+
+
+def _preview_child_env(
+    environ: dict[str, str] | None = None,
+    *,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """server childへ必要な実行環境だけを渡し、手動secret envを捨てる。"""
+    values = os.environ if environ is None else environ
+    blocked = {
+        "GEMINI_API_KEY",
+        "KPX_MASTER_PASSWORD",
+        "KPX_KEY_FILE",
+        "SECRET_BROKER_KDBX_PATH",
+    }
+    child = {
+        key: value
+        for key, value in values.items()
+        if key not in blocked
+        and (not key.startswith("SECRET_") or key.startswith("SECRET_BROKER_"))
+    }
+    if extra:
+        child.update(extra)
+    return child
+
+
 def start_preview(
     root: Path,
     mode: PreviewMode | None = None,
@@ -199,6 +247,7 @@ def start_preview(
     idle_timeout: float = DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS,
     owner_grace: float = 300.0,
     port: int = 0,
+    disable_image_editor_launch: bool = False,
 ) -> PreviewSession:
     """preview server を起動する。
 
@@ -216,11 +265,6 @@ def start_preview(
     owner_session = owner_session or current_owner_session() or "unknown"
     created_at = now_iso()
 
-    auth_token_path: Path | None = None
-    auth_token: str | None = None
-    if resolved_mode == "lan":
-        auth_token_path, auth_token = _create_lan_auth_token(session_id)
-
     command = [
         sys.executable,
         "-m",
@@ -236,11 +280,15 @@ def start_preview(
     ]
     for listen_address in binds:
         command.extend(["--bind", listen_address])
-    if auth_token_path is not None:
-        command.extend(["--auth-token-file", str(auth_token_path)])
+    if resolved_mode == "lan":
+        # 子プロセスへ渡すのは非秘密のsession idだけに限定する。
+        command.extend(["--session-id", session_id])
     if owner_pid:
         command.extend(["--owner-pid", str(owner_pid)])
+    if disable_image_editor_launch:
+        command.append("--disable-image-editor-launch")
     command.append(str(root))
+    inherited_fds = _broker_inherited_fds()
 
     try:
         process = subprocess.Popen(
@@ -249,9 +297,11 @@ def start_preview(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
+            close_fds=True,
+            pass_fds=inherited_fds,
+            env=_preview_child_env(),
         )
     except OSError as exc:
-        _remove_auth_token(auth_token_path)
         raise PreviewConfigurationError(
             "preview server failed before becoming ready"
         ) from exc
@@ -259,15 +309,9 @@ def start_preview(
         port = _wait_for_ready_signal(process)
     except Exception:
         _terminate_preview_process(process)
-        _remove_auth_token(auth_token_path)
         raise
     base_urls = tuple(f"http://{listen_address}:{port}/index.html" for listen_address in binds)
     share_urls = base_urls
-    if auth_token is not None:
-        share_urls = tuple(
-            f"{base_url}?{LAN_TOKEN_QUERY_NAME}={auth_token}"
-            for base_url in base_urls
-        )
     url = share_urls[0]
     manifest_path = root / "annotations" / f"preview-session-{session_id}.json"
     session = PreviewSession(
@@ -288,7 +332,6 @@ def start_preview(
         idle_timeout=idle_timeout,
         binds=binds,
         share_urls=share_urls,
-        auth_token_path=str(auth_token_path) if auth_token_path is not None else None,
         process=process,
     )
     write_session_manifest(manifest_path, session)
@@ -379,67 +422,6 @@ def _validate_bind(bind: str) -> str:
     return bind
 
 
-def _token_sidecar_path(session_id: str) -> Path:
-    if SESSION_ID_RE.fullmatch(session_id) is None:
-        raise ValueError("invalid preview session identifier")
-    auth_directory = (Path(tempfile.gettempdir()) / "reviewable-html-workbench-auth").resolve()
-    path = (auth_directory / f"{session_id}.token").resolve()
-    if path.parent != auth_directory:
-        raise ValueError("invalid preview session identifier")
-    return path
-
-
-def _create_lan_auth_token(session_id: str) -> tuple[Path, str]:
-    token = secrets.token_urlsafe(32)
-    path = _token_sidecar_path(session_id)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        os.write(descriptor, token.encode("ascii"))
-    finally:
-        os.close(descriptor)
-    return path, token
-
-
-def _remove_auth_token(path: Path | None) -> None:
-    if path is None:
-        return
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
-
-
-def read_session_auth_token(root: Path, manifest: dict[str, object]) -> str | None:
-    """LAN sessionの0600 sidecarからtokenを読み込む。"""
-
-    if manifest.get("mode") != "lan":
-        return None
-    manifest_root = manifest.get("root")
-    if not isinstance(manifest_root, str) or Path(manifest_root).resolve() != root.resolve():
-        return None
-    session_id = manifest.get("session_id")
-    if not isinstance(session_id, str) or not session_id:
-        return None
-    try:
-        path = _token_sidecar_path(session_id)
-    except ValueError:
-        return None
-    try:
-        mode = path.stat().st_mode & 0o777
-        if mode != 0o600:
-            return None
-        token = path.read_text(encoding="ascii").strip()
-    except (OSError, UnicodeError):
-        return None
-    return token or None
-
-
-def _clean_url(url: str) -> str:
-    return url.partition("?")[0]
-
-
 def find_active_session(root: Path) -> dict[str, object] | None:
     """Return the manifest of the most recently created running preview session under *root*, or None."""
     annotations = root / "annotations"
@@ -465,11 +447,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="preview_server")
     parser.add_argument("--serve", type=int, metavar="PORT")
     parser.add_argument("--bind", action="append", dest="binds")
-    parser.add_argument("--auth-token-file")
     parser.add_argument("--owner-session", default="unknown")
     parser.add_argument("--owner-pid", type=int)
     parser.add_argument("--idle-timeout", type=float, default=DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS)
     parser.add_argument("--owner-grace", type=float, default=300.0)
+    parser.add_argument("--session-id")
+    parser.add_argument("--disable-image-editor-launch", action="store_true")
     parser.add_argument("root", nargs="?")
     return parser
 
@@ -486,7 +469,8 @@ def main() -> int:
         owner_pid=args.owner_pid,
         idle_timeout=args.idle_timeout,
         owner_grace=args.owner_grace,
-        auth_token_file=Path(args.auth_token_file) if args.auth_token_file else None,
+        session_id=args.session_id,
+        disable_image_editor_launch=args.disable_image_editor_launch,
     )
     return 0
 

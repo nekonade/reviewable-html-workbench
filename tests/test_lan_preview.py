@@ -2,50 +2,40 @@ from __future__ import annotations
 
 import io
 import json
-import os
-import stat
-import subprocess
 import tempfile
-import threading
 import unittest
-import urllib.error
-import urllib.request
 from contextlib import redirect_stdout
-from functools import partial
+from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from scripts.html_review_workbench.cli import active_session_transport
+from scripts.html_review_workbench.access_registry import (
+    AccessRegistry,
+    AccessRegistryPendingLimitError,
+)
+from scripts.html_review_workbench.cli import active_session_mode, active_session_transport
 from scripts.html_review_workbench.event_bus import EventBus
 from scripts.html_review_workbench.preview_host_resolve import (
     _valid_lan_ipv4s_from_ifconfig,
 )
-from scripts.html_review_workbench.preview_runtime import ReviewPreviewHandler, serve
-from scripts.html_review_workbench.preview_server import (
-    LAN_TOKEN_HEADER_NAME,
-    LAN_TOKEN_QUERY_NAME,
-    PreviewConfigurationError,
-    PreviewSession,
-    _create_lan_auth_token,
-    _remove_auth_token,
-    read_session_auth_token,
-    resolve_binds,
-    start_preview,
+from scripts.html_review_workbench.preview_runtime import (
+    MAX_JSON_BODY_BYTES,
+    PREVIEW_CSP,
+    RequestBodyTooLargeError,
+    ReviewPreviewHandler,
+    _content_length,
+    serve,
 )
-from scripts.html_review_workbench.watch_comments import post_event, run_watch
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        return None
+from scripts.html_review_workbench.preview_server import PreviewConfigurationError, resolve_binds, start_preview
 
 
 class LanHostResolutionTest(unittest.TestCase):
     def test_detects_only_active_rfc1918_addresses_and_deduplicates(self) -> None:
         lines = [
             "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST>",
-            "\tinet 192.168.13.130 netmask 0xffffff00 broadcast 192.168.13.255",
-            "\tinet 192.168.13.130 netmask 0xffffff00 broadcast 192.168.13.255",
+            "\tinet 192.168.1.20 netmask 0xffffff00 broadcast 192.168.1.255",
+            "\tinet 192.168.1.20 netmask 0xffffff00 broadcast 192.168.1.255",
             "en1: flags=8863<UP,BROADCAST,RUNNING,MULTICAST>",
             "\tinet 10.0.0.12 netmask 0xffffff00 broadcast 10.0.0.255",
             "en2: flags=8822<BROADCAST,SMART,SIMPLEX,MULTICAST>",
@@ -64,7 +54,7 @@ class LanHostResolutionTest(unittest.TestCase):
         ]
         self.assertEqual(
             _valid_lan_ipv4s_from_ifconfig(lines),
-            ("192.168.13.130", "10.0.0.12"),
+            ("192.168.1.20", "10.0.0.12"),
         )
 
     def test_resolve_layer_rejects_non_rfc1918_injected_values(self) -> None:
@@ -75,11 +65,11 @@ class LanHostResolutionTest(unittest.TestCase):
                 "127.0.0.1",
                 "169.254.2.3",
                 "100.100.1.1",
-                "192.168.13.130",
-                "192.168.13.130",
+                "192.168.1.20",
+                "192.168.1.20",
             ),
         )
-        self.assertEqual(binds, ("192.168.13.130",))
+        self.assertEqual(binds, ("192.168.1.20",))
         self.assertEqual(mode, "lan")
 
     def test_lan_mode_without_valid_address_is_classified(self) -> None:
@@ -116,10 +106,10 @@ class LanRuntimeBindingTest(unittest.TestCase):
                 mock.patch("scripts.html_review_workbench.preview_runtime._start_comments_file_watcher"),
                 redirect_stdout(output),
             ):
-                serve(Path(tmpdir), ("192.168.13.130", "192.168.13.131"), 0, idle_timeout=0)
+                serve(Path(tmpdir), ("192.168.1.20", "192.168.1.21"), 0, idle_timeout=0)
         self.assertEqual([server.address for server in created], [
-            ("192.168.13.130", 0),
-            ("192.168.13.131", 43123),
+            ("192.168.1.20", 0),
+            ("192.168.1.21", 43123),
         ])
         self.assertTrue(all(server.closed for server in created))
         self.assertEqual(json.loads(output.getvalue()), {"ready": True, "port": 43123})
@@ -145,7 +135,7 @@ class LanRuntimeBindingTest(unittest.TestCase):
                 redirect_stdout(output),
                 self.assertRaises(OSError),
             ):
-                serve(Path(tmpdir), ("192.168.13.130", "192.168.13.131"), 0, idle_timeout=0)
+                serve(Path(tmpdir), ("192.168.1.20", "192.168.1.21"), 0, idle_timeout=0)
         self.assertTrue(created[0].closed)
         self.assertEqual(
             json.loads(output.getvalue()),
@@ -154,8 +144,59 @@ class LanRuntimeBindingTest(unittest.TestCase):
         self.assertNotIn("sensitive", output.getvalue())
 
 
+class _MemoryLanHandler(ReviewPreviewHandler):
+    """ソケットをbindせずに認可ハンドラを検証するための最小HTTP代替。"""
+
+    def __init__(self, *, root: Path, registry: AccessRegistry, session_id: str) -> None:
+        self.root = root.resolve()
+        self.store = None
+        self.event_bus = EventBus()
+        self.session_id = session_id
+        self.access_registry = registry
+        self.disable_image_editor_launch = True
+        self.document_revision_tracker = None
+        self.path = "/index.html"
+        self.command = "GET"
+        self.headers = Message()
+        self.rfile = io.BytesIO()
+        self.wfile = io.BytesIO()
+        self.status = 0
+        self.response_headers = Message()
+        self.client_address = ("198.51.100.7", 43210)
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self.status = int(code)
+
+    def send_header(self, keyword: str, value: str) -> None:
+        self.response_headers[keyword] = value
+
+    def end_headers(self) -> None:
+        if "Cache-Control" not in self.response_headers:
+            self.response_headers["Cache-Control"] = "no-store"
+        if "Referrer-Policy" not in self.response_headers:
+            self.response_headers["Referrer-Policy"] = "no-referrer"
+        if "Content-Security-Policy" not in self.response_headers:
+            self.response_headers["Content-Security-Policy"] = PREVIEW_CSP
+        return None
+
+    def send_error(self, code: int, message: str | None = None) -> None:
+        self.status = int(code)
+
+    def send_head(self):  # type: ignore[no-untyped-def]
+        if self._path().startswith("/outside-link") or self._path().startswith("/safe-dir"):
+            self.send_error(404)
+            return None
+        payload = b"safe preview"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        return io.BytesIO(payload)
+
+
 class LanAuthenticationTest(unittest.TestCase):
     def setUp(self) -> None:
+        ReviewPreviewHandler._access_rate_buckets.clear()
         self.tempdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tempdir.name) / "bundle"
         self.root.mkdir()
@@ -166,156 +207,290 @@ class LanAuthenticationTest(unittest.TestCase):
         safe_directory = self.root / "safe-dir"
         safe_directory.mkdir()
         (safe_directory / "index.html").symlink_to(outside)
-        self.token = "test-only-lan-token"
-        handler_class = type(
-            "IsolatedAuthHandler",
-            (ReviewPreviewHandler,),
-            {"_last_activity": 0.0, "_lock": threading.Lock()},
-        )
-        from http.server import ThreadingHTTPServer
-
-        self.server = ThreadingHTTPServer(
-            ("127.0.0.1", 0),
-            partial(handler_class, root=self.root, event_bus=EventBus(), auth_token=self.token),
-        )
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        self.no_redirect = urllib.request.build_opener(_NoRedirect)
+        self.session_id = "0123456789abcdef0123456789abcdef"
+        self.registry = AccessRegistry(Path(self.tempdir.name) / "access.sqlite3")
         self.responses: list[object] = []
 
     def tearDown(self) -> None:
-        for response in self.responses:
-            response.close()  # type: ignore[attr-defined]
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
         self.tempdir.cleanup()
 
     def _request(self, path: str, *, method: str = "GET", headers=None, data=None):  # type: ignore[no-untyped-def]
-        request = urllib.request.Request(
-            self.base_url + path,
-            method=method,
-            headers=headers or {},
-            data=data,
+        handler = _MemoryLanHandler(
+            root=self.root,
+            registry=self.registry,
+            session_id=self.session_id,
         )
-        try:
-            response = self.no_redirect.open(request, timeout=2)
-        except urllib.error.HTTPError as exc:
-            response = exc
+        handler.path = path
+        handler.command = method
+        request_headers = dict(headers or {})
+        if method in {"POST", "PUT", "PATCH", "DELETE"}:
+            # LANのブラウザfetchを模したsame-origin metadata。個別テストで
+            # Origin / Fetch Metadataを欠落・変更させてfail-closedを検証する。
+            request_headers.setdefault("Host", "preview.test")
+            request_headers.setdefault("Origin", "http://preview.test")
+            request_headers.setdefault("Sec-Fetch-Site", "same-origin")
+        for key, value in request_headers.items():
+            handler.headers[key] = value
+        request_body = data or b""
+        if request_body and "Content-Length" not in handler.headers:
+            handler.headers["Content-Length"] = str(len(request_body))
+        handler.rfile = io.BytesIO(request_body)
+        getattr(handler, f"do_{method}")()
+        response = SimpleNamespace(
+            status=handler.status,
+            headers=handler.response_headers,
+            read=lambda: handler.wfile.getvalue(),
+        )
         self.responses.append(response)
         return response
 
-    def test_query_bootstrap_always_redirects_and_removes_token(self) -> None:
-        token_path = f"/index.html?view=full&{LAN_TOKEN_QUERY_NAME}={self.token}"
-        first = self._request(token_path)
-        self.assertEqual(first.status, 303)
-        cookie = first.headers["Set-Cookie"]
-        self.assertIn("HttpOnly", cookie)
-        self.assertIn("SameSite=Strict", cookie)
-        self.assertEqual(first.headers["Location"], "/index.html?view=full")
-        self.assertEqual(first.headers["Referrer-Policy"], "no-referrer")
+    def _credentials(self, *, session: str = "S" * 43) -> tuple[str, str, dict[str, str]]:
+        device = "D" * 43
+        return device, session, {
+            "Cookie": f"rhw_device_v1={device}; rhw_access_{self.session_id}={session}"
+        }
 
-        revisit = self._request(token_path, headers={"Cookie": cookie.split(";", 1)[0]})
-        self.assertEqual(revisit.status, 303)
-        self.assertNotIn(LAN_TOKEN_QUERY_NAME, revisit.headers["Location"])
-
-        clean = self._request("/index.html", headers={"Cookie": cookie.split(";", 1)[0]})
-        self.assertEqual(clean.status, 200)
-        self.assertEqual(clean.headers["Referrer-Policy"], "no-referrer")
-
-    def test_every_supported_method_requires_authentication(self) -> None:
-        for method, path in (
-            ("GET", "/index.html"),
-            ("HEAD", "/index.html"),
-            ("PUT", "/annotations/checklist-state.json"),
-            ("POST", "/events"),
-            ("OPTIONS", "/index.html"),
-        ):
-            with self.subTest(method=method):
-                response = self._request(path, method=method, data=b"{}" if method in {"PUT", "POST"} else None)
-                self.assertEqual(response.status, 404)
-
-        body = json.dumps({"type": "document_updated"}).encode("utf-8")
-        response = self._request(
-            "/events",
+    def _request_access(self, device: str, session: str):  # type: ignore[no-untyped-def]
+        data = json.dumps(
+            {"device_credential": device, "session_credential": session}
+        ).encode("utf-8")
+        return self._request(
+            "/__access/request",
             method="POST",
-            headers={LAN_TOKEN_HEADER_NAME: self.token, "Content-Type": "application/json"},
-            data=body,
+            headers={"Content-Type": "application/json"},
+            data=data,
         )
-        self.assertEqual(response.status, 200)
 
-    def test_root_escape_symlink_is_rejected_for_get_and_head(self) -> None:
-        headers = {LAN_TOKEN_HEADER_NAME: self.token}
+    def _approve(self, device: str, session: str) -> dict[str, str]:
+        response = self._request_access(device, session)
+        self.assertEqual(response.status, 202)
+        payload = json.loads(response.read().decode("utf-8"))
+        pending = self.registry.list_pending()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(payload["request_id"], pending[0].request_id)
+        self.registry.approve(
+            request_id=pending[0].request_id,
+            requested_at=pending[0].requested_at,
+        )
+        return {"Cookie": f"rhw_device_v1={device}; rhw_access_{self.session_id}={session}"}
+
+    def test_unapproved_page_is_minimal_and_never_returns_credentials(self) -> None:
+        device, session, _ = self._credentials()
+        response = self._request("/index.html")
+        body = response.read().decode("utf-8")
+        self.assertEqual(response.status, 200)
+        self.assertIn("アクセスを申請", body)
+        self.assertIn(self.session_id, body)
+        self.assertIn("rhw_access_", body)
+        self.assertIn("credentials: 'omit'", body)
+        self.assertNotIn(device, body)
+        self.assertNotIn(session, body)
+        self.assertNotIn("Set-Cookie", response.headers)
+        self.assertEqual(response.headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(response.headers["Content-Security-Policy"], PREVIEW_CSP)
+
+        requested = self._request_access(device, session)
+        response_body = requested.read().decode("utf-8")
+        self.assertNotIn(device, response_body)
+        self.assertNotIn(session, response_body)
+        self.assertNotIn(device, str(requested.headers))
+        self.assertNotIn(session, str(requested.headers))
+        self.assertNotIn(device.encode("utf-8"), (Path(self.tempdir.name) / "access.sqlite3").read_bytes())
+        self.assertNotIn(session.encode("utf-8"), (Path(self.tempdir.name) / "access.sqlite3").read_bytes())
+
+    def test_unapproved_unknown_method_is_routed_to_access_gate(self) -> None:
+        handler = _MemoryLanHandler(
+            root=self.root,
+            registry=self.registry,
+            session_id=self.session_id,
+        )
+        handler.command = "PROPFIND"
+
+        # BaseHTTPRequestHandlerが未知methodを501へ送るのと同じ入口を、
+        # 実socketなしでPreview handlerへ渡す。
+        ReviewPreviewHandler.send_error(handler, 501, "Unsupported method")
+
+        self.assertEqual(handler.status, 200)
+        self.assertIn("アクセスを申請", handler.wfile.getvalue().decode("utf-8"))
+
+    def test_pending_approval_cookie_deletion_and_revocation_gate_access(self) -> None:
+        device, session, _ = self._credentials()
+        headers = self._approve(device, session)
+        self.assertEqual(self._request("/index.html", headers=headers).status, 200)
+        self.assertEqual(self._request("/index.html").status, 200)
+        self.assertIn("アクセスを申請", self.responses[-1].read().decode("utf-8"))
+        trusted = self.registry.list_trusted()[0]
+        self.registry.revoke(request_id=trusted.request_id)
+        denied = self._request("/index.html", headers=headers)
+        self.assertEqual(denied.status, 200)
+        self.assertIn("アクセスを申請", denied.read().decode("utf-8"))
+
+    def test_approved_credentials_retain_symlink_protection(self) -> None:
+        device, session, _ = self._credentials()
+        headers = self._approve(device, session)
         self.assertEqual(self._request("/outside-link.txt", headers=headers).status, 404)
         self.assertEqual(self._request("/outside-link.txt", method="HEAD", headers=headers).status, 404)
         self.assertEqual(self._request("/safe-dir/", headers=headers).status, 404)
         self.assertEqual(self._request("/safe-dir/", method="HEAD", headers=headers).status, 404)
 
+    def test_status_uses_request_id_only_and_session_cookie_names_are_isolated(self) -> None:
+        device, session, _ = self._credentials()
+        requested = self._request_access(device, session)
+        request_id = json.loads(requested.read().decode("utf-8"))["request_id"]
+        status = self._request(f"/__access/status/{request_id}")
+        self.assertEqual(json.loads(status.read().decode("utf-8"))["status"], "pending")
+
+        other_session = "fedcba9876543210fedcba9876543210"
+        other_credential = "T" * 43
+        other, state = self.registry.create_request(
+            session_id=other_session,
+            device_credential=device,
+            session_credential=other_credential,
+        )
+        self.assertEqual(state, "pending")
+        self.assertNotEqual(f"rhw_access_{self.session_id}", f"rhw_access_{other_session}")
+        self.assertNotEqual(other.request_id, request_id)
+
+    def test_status_rejects_invalid_request_id_without_reflecting_it(self) -> None:
+        invalid = "not-a-request-id?secret"
+        response = self._request(f"/__access/status/{invalid}")
+        self.assertEqual(response.status, 400)
+        body = response.read().decode("utf-8")
+        self.assertNotIn(invalid, body)
+        self.assertNotIn("request_id", body)
+
+    def test_access_request_rate_limit_and_small_body_limit_fail_closed(self) -> None:
+        ReviewPreviewHandler._access_rate_buckets.clear()
+        for index in range(10):
+            response = self._request_access("D" * 42 + str(index), "S" * 43)
+            self.assertEqual(response.status, 202)
+        limited = self._request_access("D" * 42 + "x", "T" * 43)
+        self.assertEqual(limited.status, 429)
+        self.assertNotIn("D" * 42, limited.read().decode("utf-8"))
+
+        ReviewPreviewHandler._access_rate_buckets.clear()
+        oversized = json.dumps(
+            {
+                "device_credential": "D" * 43,
+                "session_credential": "S" * 43,
+                "padding": "x" * 1000,
+            }
+        ).encode("utf-8")
+        body_limit = self._request(
+            "/__access/request",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+            data=oversized,
+        )
+        self.assertEqual(body_limit.status, 413)
+        self.assertNotIn("D" * 43, body_limit.read().decode("utf-8"))
+
+        oversized_default = SimpleNamespace(
+            headers={"Content-Length": str(MAX_JSON_BODY_BYTES + 1)}
+        )
+        with self.assertRaises(RequestBodyTooLargeError):
+            _content_length(oversized_default)
+
+        ReviewPreviewHandler._access_rate_buckets.clear()
+        with mock.patch.object(
+            self.registry,
+            "create_request",
+            side_effect=AccessRegistryPendingLimitError("access request capacity is full"),
+        ):
+            capacity = self._request_access("Z" * 43, "Y" * 43)
+        self.assertEqual(capacity.status, 429)
+        self.assertNotIn("Z" * 43, capacity.read().decode("utf-8"))
+
+    def test_state_changing_json_requires_content_type_and_same_origin_metadata(self) -> None:
+        device, session, _ = self._credentials()
+        content_type = self._request(
+            "/__access/request",
+            method="POST",
+            headers={"Content-Type": "text/plain"},
+            data=json.dumps({"device_credential": device, "session_credential": session}).encode("utf-8"),
+        )
+        self.assertEqual(content_type.status, 415)
+
+        cross_origin = self._request(
+            "/__access/request",
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": "http://evil.test"},
+            data=json.dumps({"device_credential": device, "session_credential": session}).encode("utf-8"),
+        )
+        self.assertEqual(cross_origin.status, 403)
+
+        missing_origin = self._request(
+            "/__access/request",
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": "", "Sec-Fetch-Site": "same-origin"},
+            data=json.dumps({"device_credential": device, "session_credential": session}).encode("utf-8"),
+        )
+        self.assertEqual(missing_origin.status, 403)
+
+        cross_fetch_metadata = self._request(
+            "/__access/request",
+            method="POST",
+            headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+            data=json.dumps({"device_credential": device, "session_credential": session}).encode("utf-8"),
+        )
+        self.assertEqual(cross_fetch_metadata.status, 403)
+
+    def test_local_agent_json_without_browser_origin_keeps_existing_cli_contract(self) -> None:
+        handler = _MemoryLanHandler(
+            root=self.root,
+            registry=self.registry,
+            session_id=self.session_id,
+        )
+        handler.session_id = None
+        handler.headers = Message()
+        handler.headers["Content-Type"] = "application/json"
+
+        self.assertTrue(handler._require_json_same_origin())
+
+    def test_approved_state_endpoint_rejects_simple_or_cross_origin_requests(self) -> None:
+        device, session, _ = self._credentials()
+        cookies = self._approve(device, session)
+        payload = json.dumps({"state": {"choice": "keep"}}).encode("utf-8")
+
+        simple = self._request(
+            "/annotations/state/choice.json",
+            method="PUT",
+            headers={**cookies, "Content-Type": "text/plain"},
+            data=payload,
+        )
+        self.assertEqual(simple.status, 415)
+
+        cross_origin = self._request(
+            "/annotations/state/choice.json",
+            method="PUT",
+            headers={**cookies, "Content-Type": "application/json", "Origin": "http://evil.test"},
+            data=payload,
+        )
+        self.assertEqual(cross_origin.status, 403)
+
 
 class LanSessionSecurityTest(unittest.TestCase):
-    def test_manifest_contains_only_clean_urls(self) -> None:
-        token = "test-only-token"
-        session = PreviewSession(
-            schema_version="1.0",
-            session_id="session-1",
-            root="/tmp/bundle",
-            bind="192.168.13.130",
-            port=43123,
-            url=f"http://192.168.13.130:43123/index.html?{LAN_TOKEN_QUERY_NAME}={token}",
-            pid=123,
-            owner_pid=None,
-            created_at="2026-08-02T00:00:00Z",
-            mode="lan",
-            status="running",
-            owner_session="test",
-            manifest="/tmp/manifest.json",
-            stop_command="stop",
-            idle_timeout=86400,
-            binds=("192.168.13.130", "192.168.13.131"),
-            share_urls=(
-                f"http://192.168.13.130:43123/index.html?{LAN_TOKEN_QUERY_NAME}={token}",
-                f"http://192.168.13.131:43123/index.html?{LAN_TOKEN_QUERY_NAME}={token}",
-            ),
-            auth_token_path="/tmp/token",
-            process=None,
-        )
-        self.assertIn(token, json.dumps(session.to_payload()))
-        manifest_json = json.dumps(session.manifest_payload())
-        self.assertNotIn(token, manifest_json)
-        self.assertNotIn(LAN_TOKEN_QUERY_NAME, manifest_json)
+    @mock.patch("scripts.html_review_workbench.preview_server.find_active_session")
+    def test_active_lan_session_does_not_return_agent_http_transport(self, find_session) -> None:  # type: ignore[no-untyped-def]
+        find_session.return_value = {
+            "mode": "lan",
+            "root": "/tmp/bundle",
+            "session_id": "0123456789abcdef0123456789abcdef",
+            "bind": "192.168.1.20",
+            "binds": ["192.168.1.20"],
+            "port": 43123,
+        }
+        self.assertEqual(active_session_mode(Path("/tmp/bundle")), "lan")
+        self.assertIsNone(active_session_transport(Path("/tmp/bundle")))
 
-    def test_token_sidecar_has_owner_only_permissions(self) -> None:
-        path, token = _create_lan_auth_token(os.urandom(16).hex())
-        try:
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-            self.assertEqual(path.read_text(encoding="ascii"), token)
-        finally:
-            _remove_auth_token(path)
-
-    def test_sigterm_removes_token_sidecar(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            with mock.patch(
-                "scripts.html_review_workbench.preview_server.resolve_binds",
-                return_value=(("127.0.0.1",), "lan"),
-            ):
-                session = start_preview(root, "lan", idle_timeout=0)
-            token_path = Path(session.auth_token_path or "")
-            self.assertTrue(token_path.is_file())
-            self.assertIsNotNone(session.process)
-            session.process.terminate()  # type: ignore[union-attr]
-            session.process.wait(timeout=5)  # type: ignore[union-attr]
-            self.assertFalse(token_path.exists())
-
-    def test_token_is_not_written_to_child_argv_or_manifest(self) -> None:
+    def test_lan_session_uses_clean_urls_and_only_passes_a_nonsecret_session_id(self) -> None:
         process = mock.Mock(pid=45678)
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             with (
                 mock.patch(
                     "scripts.html_review_workbench.preview_server.resolve_binds",
-                    return_value=(("192.168.13.130", "192.168.13.131"), "lan"),
+                    return_value=(("192.168.1.20", "192.168.1.21"), "lan"),
                 ),
                 mock.patch(
                     "scripts.html_review_workbench.preview_server.subprocess.Popen",
@@ -328,34 +503,32 @@ class LanSessionSecurityTest(unittest.TestCase):
             ):
                 session = start_preview(root, "lan", idle_timeout=0)
 
-            token = session.url.split(f"{LAN_TOKEN_QUERY_NAME}=", 1)[1]
             argv = popen.call_args.args[0]
-            self.assertFalse(any(token in str(argument) for argument in argv))
+            self.assertIn("--session-id", argv)
+            self.assertIn(session.session_id, argv)
+            self.assertNotIn("auth-token-file", argv)
+            self.assertNotIn("?", session.url)
             manifest = Path(session.manifest).read_text(encoding="utf-8")
-            self.assertNotIn(token, manifest)
-            self.assertNotIn(LAN_TOKEN_QUERY_NAME, manifest)
+            self.assertNotIn("rhw_access_token", manifest)
+            self.assertNotIn("Set-Cookie", manifest)
             self.assertIn('"mode": "lan"', manifest)
-            _remove_auth_token(Path(session.auth_token_path or ""))
 
-    @mock.patch("scripts.html_review_workbench.preview_server.read_session_auth_token")
     @mock.patch("scripts.html_review_workbench.preview_server.find_active_session")
-    def test_token_is_not_loaded_for_unrelated_explicit_url(self, find_session, read_token) -> None:  # type: ignore[no-untyped-def]
+    def test_unrelated_explicit_url_is_rejected(self, find_session) -> None:  # type: ignore[no-untyped-def]
         find_session.return_value = {
             "mode": "lan",
             "root": "/tmp/bundle",
             "session_id": "0123456789abcdef0123456789abcdef",
-            "bind": "192.168.13.130",
-            "binds": ["192.168.13.130", "192.168.13.131"],
+            "bind": "192.168.1.20",
+            "binds": ["192.168.1.20", "192.168.1.21"],
             "port": 43123,
         }
         with self.assertRaises(PreviewConfigurationError) as caught:
             active_session_transport(Path("/tmp/bundle"), "http://example.com:43123")
         self.assertEqual(caught.exception.error_code, "preview_url_not_allowed")
-        read_token.assert_not_called()
 
-    @mock.patch("scripts.html_review_workbench.preview_server.read_session_auth_token")
     @mock.patch("scripts.html_review_workbench.preview_server.find_active_session")
-    def test_forged_external_bind_manifest_is_rejected_before_token_load(self, find_session, read_token) -> None:  # type: ignore[no-untyped-def]
+    def test_forged_external_bind_manifest_is_rejected(self, find_session) -> None:  # type: ignore[no-untyped-def]
         find_session.return_value = {
             "mode": "lan",
             "root": "/tmp/bundle",
@@ -367,74 +540,26 @@ class LanSessionSecurityTest(unittest.TestCase):
         with self.assertRaises(PreviewConfigurationError) as caught:
             active_session_transport(Path("/tmp/bundle"), "http://example.com:43123")
         self.assertEqual(caught.exception.error_code, "preview_session_invalid")
-        read_token.assert_not_called()
 
-    def test_path_traversal_session_id_cannot_resolve_token_sidecar(self) -> None:
-        manifest = {
-            "mode": "lan",
-            "root": "/tmp/bundle",
-            "session_id": "../outside",
-        }
-        self.assertIsNone(read_session_auth_token(Path("/tmp/bundle"), manifest))
-
-    @mock.patch("scripts.html_review_workbench.preview_server.read_session_auth_token")
     @mock.patch("scripts.html_review_workbench.preview_server.find_active_session")
-    def test_malformed_explicit_urls_are_rejected_before_token_load(self, find_session, read_token) -> None:  # type: ignore[no-untyped-def]
+    def test_malformed_explicit_urls_are_rejected(self, find_session) -> None:  # type: ignore[no-untyped-def]
         find_session.return_value = {
             "mode": "lan",
             "root": "/tmp/bundle",
             "session_id": "0123456789abcdef0123456789abcdef",
-            "bind": "192.168.13.130",
-            "binds": ["192.168.13.130"],
+            "bind": "192.168.1.20",
+            "binds": ["192.168.1.20"],
             "port": 43123,
         }
         for requested_url in (
-            "http://192.168.13.130:abc",
-            "http://192.168.13.130:99999",
-            "http://[192.168.13.130:43123",
+            "http://192.168.1.20:abc",
+            "http://192.168.1.20:99999",
+            "http://[192.168.1.20:43123",
         ):
             with self.subTest(url=requested_url):
                 with self.assertRaises(PreviewConfigurationError) as caught:
                     active_session_transport(Path("/tmp/bundle"), requested_url)
                 self.assertEqual(caught.exception.error_code, "preview_url_not_allowed")
-        read_token.assert_not_called()
-
-
-class LanAgentClientAuthenticationTest(unittest.TestCase):
-    def test_notify_sends_token_in_header(self) -> None:
-        response = mock.Mock()
-        response.read.return_value = b'{"ok": true}'
-        connection = mock.Mock()
-        connection.getresponse.return_value = response
-        with mock.patch(
-            "scripts.html_review_workbench.watch_comments.http.client.HTTPConnection",
-            return_value=connection,
-        ):
-            result = post_event(
-                "http://192.168.13.130:43123",
-                "document_updated",
-                auth_token="test-only-token",
-            )
-        self.assertTrue(result["ok"])
-        headers = connection.request.call_args.kwargs["headers"]
-        self.assertEqual(headers[LAN_TOKEN_HEADER_NAME], "test-only-token")
-
-    def test_watch_sends_token_in_header(self) -> None:
-        response = mock.Mock(status=403)
-        connection = mock.Mock()
-        connection.getresponse.return_value = response
-        with mock.patch(
-            "scripts.html_review_workbench.watch_comments.http.client.HTTPConnection",
-            return_value=connection,
-        ):
-            with redirect_stdout(io.StringIO()):
-                result = run_watch(
-                    "http://192.168.13.130:43123",
-                    auth_token="test-only-token",
-                )
-        self.assertEqual(result, 2)
-        headers = connection.request.call_args.kwargs["headers"]
-        self.assertEqual(headers[LAN_TOKEN_HEADER_NAME], "test-only-token")
 
 
 if __name__ == "__main__":

@@ -168,6 +168,124 @@ class CommentStoreTest(unittest.TestCase):
             self.assertEqual(raised.exception.error_code, "comments_document_id_mismatch")
             self.assertEqual(store.path.read_bytes(), before)
 
+    def test_add_image_review_creates_draft_thread(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommentStore(Path(tmp))
+            thread = store.add_image_review(
+                document_id="doc-1",
+                block_id="image-block",
+                image_id="img-block-1",
+                relative_path="annotations/image-reviews/img_abc123.png",
+                extension="png",
+            )
+
+            self.assertTrue(thread["draft"])
+            self.assertEqual(thread["anchor"], {"kind": "image", "image_id": "img-block-1"})
+            self.assertEqual(thread["image_review"]["relative_path"], "annotations/image-reviews/img_abc123.png")
+            self.assertEqual(thread["image_review"]["extension"], "png")
+            self.assertEqual(thread["comment"], "")
+
+            payload = store.read("doc-1")
+            self.assertEqual(payload["comments"][0]["id"], thread["id"])
+
+    def test_image_review_draft_can_be_saved_with_comment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommentStore(Path(tmp))
+            store.add_image_review(
+                document_id="doc-1",
+                block_id="image-block",
+                image_id="img-block-1",
+                relative_path="annotations/image-reviews/img_abc123.png",
+                extension="png",
+            )
+            payload = store.read("doc-1")
+            payload["comments"][0]["comment"] = "この画像の色を調整してください"
+            payload["comments"][0]["draft"] = False
+            store.write(payload)
+
+            payload = store.read("doc-1")
+            self.assertFalse(payload["comments"][0]["draft"])
+            self.assertEqual(payload["comments"][0]["comment"], "この画像の色を調整してください")
+
+    def test_image_review_saved_without_comment_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommentStore(Path(tmp))
+            store.add_image_review(
+                document_id="doc-1",
+                block_id="image-block",
+                image_id="img-block-1",
+                relative_path="annotations/image-reviews/img_abc123.png",
+                extension="png",
+            )
+            payload = store.read("doc-1")
+            payload["comments"][0]["draft"] = False
+            payload["comments"][0]["comment"] = ""
+            with self.assertRaises(CommentStoreError):
+                store.write(payload)
+
+    def test_make_image_review_thread_validates_anchor_image_id_match(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommentStore(Path(tmp))
+            store.add_image_review(
+                document_id="doc-1",
+                block_id="image-block",
+                image_id="img-block-1",
+                relative_path="annotations/image-reviews/img_abc123.png",
+                extension="png",
+            )
+            payload = store.read("doc-1")
+            payload["comments"][0]["image_review"]["image_id"] = "different-id"
+            with self.assertRaises(CommentStoreError):
+                store.write(payload)
+
+    def test_image_review_relative_path_rejects_parent_traversal(self) -> None:
+        """`..` を含む relative_path は保存時に拒否される。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommentStore(Path(tmp))
+            store.add_image_review(
+                document_id="doc-1",
+                block_id="image-block",
+                image_id="img-block-1",
+                relative_path="annotations/image-reviews/img_abc123.png",
+                extension="png",
+            )
+            payload = store.read("doc-1")
+            payload["comments"][0]["image_review"]["relative_path"] = "../outside.png"
+            with self.assertRaises(CommentStoreError):
+                store.write(payload)
+
+    def test_image_review_relative_path_rejects_absolute_path(self) -> None:
+        """絶対パスの relative_path は保存時に拒否される。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommentStore(Path(tmp))
+            store.add_image_review(
+                document_id="doc-1",
+                block_id="image-block",
+                image_id="img-block-1",
+                relative_path="annotations/image-reviews/img_abc123.png",
+                extension="png",
+            )
+            payload = store.read("doc-1")
+            payload["comments"][0]["image_review"]["relative_path"] = "/etc/passwd"
+            with self.assertRaises(CommentStoreError):
+                store.write(payload)
+
+    def test_image_review_relative_path_rejects_outside_review_dir(self) -> None:
+        """annotations/image-reviews/ 配下以外の relative_path は保存時に拒否される。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CommentStore(Path(tmp))
+            store.add_image_review(
+                document_id="doc-1",
+                block_id="image-block",
+                image_id="img-block-1",
+                relative_path="annotations/image-reviews/img_abc123.png",
+                extension="png",
+            )
+            payload = store.read("doc-1")
+            payload["comments"][0]["image_review"]["relative_path"] = "annotations/comments.json"
+            with self.assertRaises(CommentStoreError):
+                store.write(payload)
+
 
 if __name__ == "__main__":
     unittest.main()

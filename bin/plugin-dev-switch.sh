@@ -6,12 +6,16 @@ REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 
 usage() {
   cat <<'USAGE'
-Usage: bin/plugin-dev-switch.sh dev|package|status
+Usage: bin/plugin-dev-switch.sh dev|package|status [claude|codex ...]
 
 Commands:
   dev      Replace plugin cache copies with symlinks to this repository.
   package  Restore original plugin cache copies from .bak directories.
   status   Show whether plugin caches currently point at dev or package.
+
+Targets:
+  Omit targets to operate on Claude and Codex together. Specify one or more
+  targets only when intentionally updating a single installed agent.
 USAGE
 }
 
@@ -398,12 +402,22 @@ run_for_targets() {
 }
 
 main() {
-  local command
+  local command target
   command="${1:-}"
 
   case "$command" in
     dev|package|status)
-      run_for_targets "$command" claude codex
+      shift
+      if [ "$#" -eq 0 ]; then
+        set -- claude codex
+      fi
+      for target in "$@"; do
+        case "$target" in
+          claude|codex) ;;
+          *) die "unknown target: $target" ;;
+        esac
+      done
+      run_for_targets "$command" "$@"
       ;;
     -h|--help|"")
       usage

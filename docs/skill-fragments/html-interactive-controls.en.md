@@ -2,7 +2,8 @@
 
 For documents where the reader decides by manipulating rather than only reading, write controls directly into an `html` block: sliders for trying values, toggles, reorderable cards.
 
-Inline `<script>` and inline event handlers are allowed inside `html` blocks. Loading from an external host is rejected by `check-model` — both `<script src="…">` and `<link rel="stylesheet" href="https://…">` — so the bundle stays self-contained. Use the `diagram` block when you need diagram rendering.
+Resource URL attributes such as `img/src`/`srcset`/`lowsrc`, `video`/`audio`/`source`/`track` `src`/`srcset`/`poster`, `embed`/`object`/`iframe` `src`/`data`, SVG `feImage` `href`/`xlink:href`, legacy `background`, and `link` `href`/`imagesrcset` (regardless of `rel`) use the same allowlist. Only `data:image/*` or safe bundle-local relative paths are allowed; entity/C0/HTML-whitespace obfuscation, backslashes, schemes, absolute paths, and `..` external loads are rejected even with `trusted_html`.
+SVG presentation attributes such as `fill`, `filter`, `mask`, and `clip-path` are also checked for `url(...)` references. Only fragments (`url(#id)`) and safe bundle-local relative paths are allowed; external origins, entity/C0/newline obfuscation, and protocol-relative URLs are rejected even with `trusted_html`. CSS backslash escapes (for example `u\\72l(...)`) are rejected with or without `trusted_html`. `<base>` is always rejected, including with `trusted_html`, because it changes the resolution origin for relative resources.
 
 To persist what the reader manipulated, use the bundled `RHWState`. With a preview server it saves through `PUT /annotations/state/<name>.json` so state is shared across devices; without one (published standalone, opened via `file://`) it falls back to localStorage, and to memory when neither is available. The interaction never breaks.
 

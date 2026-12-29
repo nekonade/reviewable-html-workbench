@@ -14,10 +14,10 @@
   "blocks": [
     {
       "id": "overview",
-      "type": "section",
+      "type": "html",
       "heading_level": 2,
       "title": "Overview",
-      "content": "A minimal section that future renderer tests can turn into HTML.",
+      "content": "<p>A minimal section that future renderer tests can turn into HTML.</p>",
       "review_required": true
     }
   ]

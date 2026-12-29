@@ -198,6 +198,26 @@ class GateResultPayloadTest(unittest.TestCase):
         self.assertIn("blocking_threads", payload)
         self.assertNotIn("resolved_actionable", payload)
 
+    def test_draft_image_review_is_excluded_from_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            draft_thread = _make_thread("cmt-draft", "clarify this", status="needs_agent_review")
+            draft_thread["draft"] = True
+            draft_thread["anchor"] = {"kind": "image", "image_id": "img-block-1"}
+            draft_thread["image_review"] = {
+                "image_id": "img-block-1",
+                "relative_path": "annotations/image-reviews/img_abc123.png",
+                "extension": "png",
+            }
+            draft_thread["selected_text"] = ""
+            _write_comments(root, [draft_thread])
+
+            result = check_gate(root)
+            # 下書きはゲート対象外なので、ブロックも解決候補も生じない
+            self.assertEqual(result.gate, "open")
+            self.assertEqual(result.blocking_threads, [])
+            self.assertEqual(result.resolved_actionable, [])
+
 
 if __name__ == "__main__":
     unittest.main()

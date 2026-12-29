@@ -32,6 +32,11 @@
     "metadata": {
       "type": "object",
       "properties": {
+        "trusted_html": {
+          "type": "boolean",
+          "default": false,
+          "description": "同一originで実行される特権HTMLを明示する。未指定はfalse。"
+        },
         "palette": {
           "type": "object",
           "description": "主題連動 accent の上書き。brand / brand_soft だけを light / dark 別に受ける。schema_validation.py は $ref 非対応のため inline で書く。",
@@ -116,6 +121,86 @@
           },
           "review_required": {
             "type": "boolean"
+          },
+          "review_requests": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "target",
+                "question",
+                "selection_mode",
+                "options"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                },
+                "target": {
+                  "type": "object",
+                  "required": [
+                    "text"
+                  ],
+                  "properties": {
+                    "text": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "prefix": {
+                      "type": "string",
+                      "maxLength": 48
+                    },
+                    "suffix": {
+                      "type": "string",
+                      "maxLength": 48
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "question": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "selection_mode": {
+                  "type": "string",
+                  "enum": [
+                    "single",
+                    "multiple"
+                  ]
+                },
+                "options": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "id",
+                      "label"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                      },
+                      "label": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "description": {
+                        "type": "string"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
           },
           "heading_level": {
             "type": "integer",

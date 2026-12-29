@@ -32,7 +32,7 @@ Follow the language of the latest user request for progress updates, final respo
 7. `check-model` CLIで最終render前の文書モデル品質を検査する。
 8. `render` CLIでHTML bundleを生成する。
 9. `validate` CLIでHTML bundleを検証する。
-10. ユーザー向け最終HTMLでは `--mode` を省略して共有設定（既定は認証付きLAN）で `preview` CLIを起動し、返却JSONの `url` と `stop_command` を最終応答に必ず書く。
+10. ユーザー向け最終HTMLでは `--mode` を省略して共有設定（既定はローカル）で `preview` CLIを起動し、返却JSONの `url` と `stop_command` を最終応答に必ず書く。
 11. preview 起動直後に、Monitor ツールで `watch-comments` を開始する。これによりブラウザからのコメントを自動検知できるようになる。Monitor 起動コマンド: `python3 -m scripts.html_review_workbench.cli watch-comments --root <output-dir>`。イベント受信後の処理は「コメント自動回答と解決待ちゲート」セクションに従う。
 12. ユーザーがコメントを入れたら「レビューコメントへの対応」セクションに従う。
 
@@ -151,9 +151,13 @@ When unsure about visual choices, follow four rules; explicit user direction alw
 
 ### 書ける範囲
 
-- `html` block の中に `<script>` を inline で書ける。`onclick=` 等の inline event handler も使える。
-- 外部 host からの読み込みは `check-model` が error にする (`<script src="…">` と `<link rel="stylesheet" href="https://…">` の両方)。bundle が手元で完結する性質を保つため。図表の描画ライブラリが要る場合は Mermaid の `diagram` block を使う。
-- 部品の見た目は既存の class (`rate` / `tag-yes` / `num` 等) と揃える。inline `style` の直書きは最小限にする。
+- `<script>` または `onclick=` 等の inline event handler を含む `html` block は、document model の `metadata.trusted_html: true` を**明示**した場合だけ書ける。未指定の既定値は `false` であり、`check-model` と `render` の両方が拒否する。
+- `trusted_html: true` は同一originで実行される特権コード境界である。レビュー済みでリポジトリ内に作成した静的な操作部品だけに使い、ユーザー入力、外部文書、Webから取得したHTMLをそのまま入れてはならない。
+- 外部 host からの読み込みは `check-model` がerrorにする。`<script src>`、entity化・protocol-relative・改行混入・backslashを含む`<link rel="stylesheet">`、`<style>@import url(...)</style>`、style属性や`@font-face`のCSS `url()`外部参照を拒否し、bundleをself-containedに保つ。CSS `url()`は`data:image/*`またはbundle内の安全な相対path（先頭`/`なし、`..`なし、backslashなし、schemeなし）だけを許可する。link stylesheetは安全な相対pathだけを許可し、`data:`も拒否する。`file:`, `ftp:`, `blob:`, `http(s):`、unknown scheme、絶対path、親directory参照は拒否する。trusted_htmlの有無にかかわらずstyle block/style属性のCSS backslash escape（例: `u\\72l(...)`）は禁止する。安全なinline styleの通常記法は許可する。図表の描画ライブラリが要る場合はMermaidの`diagram` blockを使う。
+- 未trusted (`trusted_html` 未指定または `false`) の `href` / `xlink:href` / `action` / `formaction` に `javascript:` scheme を書かない。HTML entity、大小文字、先頭の制御文字・HTML whitespaceを正規化した後も fail-closed で拒否する。`https:`, 相対URL、`mailto:` などの通常リンクは許可される。
+- `img/src`・`srcset`・`lowsrc`、video/audio/source/trackの`src`・`srcset`・`poster`、embed/object/iframeの`src`/`data`、SVG `feImage href`/`xlink:href`、legacy `background`、linkの`href`/`imagesrcset`（relを問わない）などresource URL消費属性も同じallowlistで検査する。`data:image/*`または安全なbundle内相対pathだけを許可し、entity/C0/HTML whitespace、backslash、scheme、絶対path、`..`を使った外部取得はtrusted_htmlでも拒否する。
+- SVGのpresentation属性（`fill` / `filter` / `mask` / `clip-path`等）に含まれる`url(...)`も同じallowlistで検査する。fragment (`url(#id)`) と安全なbundle内相対pathだけを許可し、外部origin、entity/C0/改行混入、protocol-relativeはtrusted_htmlでも拒否する。CSS backslash escape（例: `u\\72l(...)`）もtrusted_htmlの有無にかかわらず禁止する。`<base>`は相対URLの解決先を変更するためtrusted_htmlでも常に禁止する。
+- LAN previewはCSPで外部接続・埋め込み・form送信を制限するが、`trusted_html` を信用境界の代替にしてはならない。部品の見た目は既存の class (`rate` / `tag-yes` / `num` 等) と揃える。inline `style` の直書きは最小限にする。
 
 ### 触った結果を保存する
 
@@ -196,7 +200,8 @@ When unsure about visual choices, follow four rules; explicit user direction alw
 
 For documents where the reader decides by manipulating rather than only reading, write controls directly into an `html` block: sliders for trying values, toggles, reorderable cards.
 
-Inline `<script>` and inline event handlers are allowed inside `html` blocks. Loading from an external host is rejected by `check-model` — both `<script src="…">` and `<link rel="stylesheet" href="https://…">` — so the bundle stays self-contained. Use the `diagram` block when you need diagram rendering.
+Resource URL attributes such as `img/src`/`srcset`/`lowsrc`, `video`/`audio`/`source`/`track` `src`/`srcset`/`poster`, `embed`/`object`/`iframe` `src`/`data`, SVG `feImage` `href`/`xlink:href`, legacy `background`, and `link` `href`/`imagesrcset` (regardless of `rel`) use the same allowlist. Only `data:image/*` or safe bundle-local relative paths are allowed; entity/C0/HTML-whitespace obfuscation, backslashes, schemes, absolute paths, and `..` external loads are rejected even with `trusted_html`.
+SVG presentation attributes such as `fill`, `filter`, `mask`, and `clip-path` are also checked for `url(...)` references. Only fragments (`url(#id)`) and safe bundle-local relative paths are allowed; external origins, entity/C0/newline obfuscation, and protocol-relative URLs are rejected even with `trusted_html`. CSS backslash escapes (for example `u\\72l(...)`) are rejected with or without `trusted_html`. `<base>` is always rejected, including with `trusted_html`, because it changes the resolution origin for relative resources.
 
 To persist what the reader manipulated, use the bundled `RHWState`. With a preview server it saves through `PUT /annotations/state/<name>.json` so state is shared across devices; without one (published standalone, opened via `file://`) it falls back to localStorage, and to memory when neither is available. The interaction never breaks.
 
@@ -302,6 +307,72 @@ Use Mermaid source supported by mermaid.js v11. The bundled `mermaid.min.js` ren
 
 This skill does not convert a `.md` draft into HTML. It designs a reviewable HTML bundle from the beginning. Store new models under `output/tmp/<purpose>/document-model.json` or `output/<YYYY-MM-DD>_<name>/document-model.json`. If temporary natural-language input must be saved, use plain text filenames such as `source.txt`, `input.txt`, or `source-content.txt`. Use `heading_level: 2` for major sections and `heading_level: 3` for detailed subsections. Represent comparisons with tables, steps with ordered lists, parallel items with lists, commands and logs with code blocks, flows and dependencies with diagrams, and decisions or cautions with callouts.
 
+<!-- BEGIN SHARED: review-requests -->
+## 位置コメントとAI選択肢レビュー
+
+レビュー画面では、文字範囲を選ばず本文または段落間をクリックして挿入位置へコメントできる。位置コメントは「ここで改行」「この間に図を追加」など、文字列そのものではなく境界を指摘する場合に使う。agentが選択肢を用意する必要はない。
+
+ユーザーに複数の判断候補から回答してほしい箇所だけ、対象blockへ `review_requests` を宣言する。固定の「採用／不採用」を使い回さず、レビューしてほしい内容に合わせて質問・候補を設計する。
+
+```json
+{
+  "review_requests": [
+    {
+      "id": "opening-direction",
+      "target": {
+        "text": "この導入文を採用します。",
+        "prefix": "前の文。",
+        "suffix": "次の文。"
+      },
+      "question": "導入の方向性として、どの案を採りますか？",
+      "selection_mode": "single",
+      "options": [
+        {"id": "keep", "label": "現案を採用", "description": "文章は変更しません。"},
+        {"id": "soften", "label": "柔らかく修正", "description": "意味を保って語調を調整します。"}
+      ]
+    }
+  ]
+}
+```
+
+- `id` は文書全体で一意、option `id` はrequest内で一意にする。
+- `target.text` は画面に表示される文字列と完全一致させる。同じ文字列がblock内に複数ある場合は `prefix` / `suffix` で1箇所に特定する。
+- `selection_mode` は1件だけ選ばせる `single`、1件以上を選ばせる `multiple` のどちらかにする。
+- 選択肢を使わない自由記述レビューでは `review_requests` を追加しない。ユーザーは選択肢表示から通常コメントへ切り替えられる。
+- 回答は `choice_response` に当時の質問・候補・選択IDをsnapshot保存する。`ingest-review` 後は `comment` だけでなく `choice_response.selected_options` のIDとlabelを読み、解決済みなら `check-gates` の `resolved_actionable` から反映する。
+- 公開用HTMLには位置マーカー、選択肢UI、`review_requests` metadataを残さない。
+
+## Position comments and AI-defined choice reviews
+
+Reviewers can click body text or a gap between paragraphs without selecting text, then attach a comment to that insertion position. Use this for boundary feedback such as “insert a line break here” or “add a figure between these paragraphs”; no model declaration is needed.
+
+Only when the user should answer a bounded decision, add `review_requests` to the target block. Define the question and options for that specific review instead of reusing a fixed approve/reject pair. Each request ID must be unique across the document, option IDs must be unique within the request, `target.text` must exactly match visible text, and repeated target text must be disambiguated with `prefix` / `suffix`. Use `single` for exactly one selection or `multiple` for one or more selections. Do not add a request for ordinary free-form feedback; reviewers can also switch a matched request back to a regular comment.
+
+Choice answers snapshot the original question, options, and selected IDs in `choice_response`. After `ingest-review`, read `choice_response.selected_options` IDs and labels in addition to `comment`; apply resolved choices from `check-gates.resolved_actionable`. Published HTML must not retain position markers, choice controls, or `review_requests` metadata.
+<!-- END SHARED: review-requests -->
+
+<!-- BEGIN SHARED: image-review-ocr -->
+## 画像書き込みレビューとOCR
+
+HTML内の登録済み画像（`assets/images/` 配下）を右クリックすると「コピー&レビュー」が表示される。クリックするとサーバー側（配信Mac）で画像を `annotations/image-reviews/<review-id>.<ext>` へ複製し、検証済み `preview-settings.json` の `image_editor_app` で開く。「画像を開く」も同じコピーと起動条件を使う。`--disable-image-editor-launch` 指定時、または非loopback待受・LAN sessionの共有経路で `allow_shared_viewer_execution=false` の場合は、コピーを保持して起動抑止の理由を表示する。設定不正はコピー前に拒否する。アプリ不在・起動失敗・タイムアウトでもコピーと下書きを保持して警告を表示し、再試行できる。元画像は変更されない。自動テストは起動処理をモック化するか明示的に抑止する。
+
+画像レビューは下書き（draft）として保存され、サムネイル・相対パス・本文編集欄・「画像を開く」「OCR」「保存」ボタンが表示される。保存されるまでレビュー取り込み（`ingest-review`）と解決ゲート（`check-gates`）の対象外になる。レビュー欄の一覧から、画像ファイル・テキストコメントを再編集できる。
+
+OCRは保存済みの画像レビューコピーを Gemini Interactions API へ送信し、画像内の文字を原文・改行優先で返す。結果は本文編集欄へ代入し、既存本文がある場合だけ上書き確認を表示する。失敗時は本文を変えずにエラーを表示する。APIキーは Secret Broker 経由で一時注入され、承認・hash検証に失敗した場合は OCR を fail-closed で拒否する。キー・画像内容がログや返却値に出ないようにする。
+
+`publish` は画像レビュー記録をサムネイル（data URI）・相対パス・本文付きで公開HTMLへ内包し、単体HTMLでもレビュー記録を読めるようにする。
+
+## Image write-in review and OCR
+
+Right-clicking a registered image (under `assets/images/`) in the HTML shows "Copy & Review". Clicking it copies the image to `annotations/image-reviews/<review-id>.<ext>` on the serving Mac and opens it with `image_editor_app` from validated `preview-settings.json`. "Open image" reuses the same copy and launch policy. `--disable-image-editor-launch`, or `allow_shared_viewer_execution=false` on a non-loopback listener or LAN session, preserves the copy and displays why launching was suppressed. Invalid settings are rejected before copying. Missing apps, launch failures, and timeouts preserve the copy and draft, show a warning, and allow retrying. The original image is never modified. Automated tests mock or explicitly disable editor launching.
+
+An image review is saved as a draft and shows a thumbnail, relative path, body editor, and "Open image", "OCR", and "Save" buttons. Until saved, it is excluded from review ingestion (`ingest-review`) and the resolution gate (`check-gates`). Image files and text comments can be re-edited from the review list.
+
+OCR sends the saved image-review copy to the Gemini Interactions API and returns the text written in the image, preserving the original text and line breaks. The result is inserted into the body editor; an overwrite confirmation is shown only when a body already exists. On failure the body is left unchanged and an error is shown. The API key is injected temporarily through Secret Broker; OCR fails closed when approval or hash verification fails. The key and image content never appear in logs or return values.
+
+`publish` embeds image-review records (thumbnail as data URI, relative path, and body) into the published HTML so the review record remains readable in a single HTML file.
+<!-- END SHARED: image-review-ocr -->
+
 ## レビューコメントへの対応
 
 ユーザーが「コメント入れた」「レビューした」「ingest review comments」「process review comments」「reply to review comments」「apply resolved comments」等でコメントの存在を知らせた時に開始する。文書作成（手順 1-10）とは独立したインタラクションであり、以下を毎回実行する。
@@ -311,7 +382,7 @@ IMPORTANT: レビューコメントへの回答は、必ず `add-reply` CLI で 
 ### 手順
 
 1. 必ず元の `document-model.json` を `--model` で指定して `ingest-review` CLIを実行し、コメントを分類して `annotations/review-cycle-state.json` に状態を保存する。`ingest-review` はコメントスレッドへ返信を書かない。
-2. 分類結果に関係なく、各コメントの `comment` と `selected_text` を読み、設計資料の該当箇所の文脈を踏まえてコメントの意図を理解する。
+2. 分類結果に関係なく、各コメントの `comment`、`selected_text`、任意の `choice_response` を読み、設計資料の該当箇所の文脈を踏まえてコメントの意図を理解する。
 3. 回答・受領・確認依頼が必要なコメントには、実質的な回答を `add-reply` CLI で HTML コメントスレッドに書き戻す。
 4. `actionable` なコメントは、解決待ちゲートが開いてから設計へ反映し、必要に応じて再 render する。
 5. ユーザーにブラウザでの確認を依頼する。
@@ -324,7 +395,7 @@ IMPORTANT: レビューコメントへの回答は、必ず `add-reply` CLI で 
 
 ## Handling Review Comments
 
-Start this workflow when the user says comments were added or asks to `ingest review comments`, `process review comments`, `reply to review comments`, or `apply resolved comments`. Always run `ingest-review` to classify comments and write review-cycle state only, inspect each comment's `comment` and `selected_text`, write substantive answers with `add-reply` when a thread needs a response, and apply actionable feedback only when the review gates allow it. Do not answer only in chat; the durable answer belongs in the HTML comment thread.
+Start this workflow when the user says comments were added or asks to `ingest review comments`, `process review comments`, `reply to review comments`, or `apply resolved comments`. Always run `ingest-review` to classify comments and write review-cycle state only, inspect each comment's `comment`, `selected_text`, and optional `choice_response`, write substantive answers with `add-reply` when a thread needs a response, and apply actionable feedback only when the review gates allow it. Do not answer only in chat; the durable answer belongs in the HTML comment thread.
 
 ## コメント自動回答と解決待ちゲート
 
@@ -434,29 +505,39 @@ Codex / Claude では preview コマンドを一回限りの shell から起動�
 <!-- END SHARED: preview-owner-pid-note -->
 
 <!-- BEGIN SHARED: tailscale-sandbox-fallback -->
-標準previewは `--mode` を省略し、plugin rootの `preview-settings.json` にある `default_preview_mode` を使う。既定の `lan` で `bind_not_permitted` が出た場合は、同じ省略モードのコマンドだけを承認済みのsandbox外実行として再試行する。`0.0.0.0`、独自server、静的HTMLへの切替は行わない。
+標準previewは `--mode` を省略し、plugin rootの `preview-settings.json` にある `default_preview_mode` を使う。既定の `local` で `bind_not_permitted` が出た場合は、同じ省略モードのコマンドだけを承認済みのsandbox外実行として再試行する。`0.0.0.0`、独自server、静的HTMLへの切替は行わない。
 
 ユーザーが明示的に `--mode auto` を選び、Codex sandbox内で `tailscale ip -4` の読み取りに失敗する場合は、`visual-html-renderer` と同じく `python3 -m scripts.html_review_workbench.preview_host_resolve` で取得したIPv4を `HTML_REVIEW_WORKBENCH_TAILSCALE_IP` に渡してから `preview --mode auto` を起動する。
 <!-- END SHARED: tailscale-sandbox-fallback -->
 
 <!-- BEGIN SHARED: lan-preview -->
-plugin rootの `preview-settings.json` で `default_preview_mode` は `lan` に設定されている。標準のpreviewでは `--mode` を省略し、共有設定を使う。
+plugin rootの `preview-settings.json` で `default_preview_mode` は `local` に設定されている。標準のpreviewでは `--mode` を省略し、共有設定を使う。
 
 ```bash
 python3 -m scripts.html_review_workbench.cli preview \
   --root <output-dir>
 ```
 
-返却JSONの `share_urls` をユーザーへ渡す。各URLは初回だけtoken付きで、ブラウザは認証cookie設定後にtokenなしURLへ移動する。明示的な `--mode local|auto|tailscale|lan|off` は共有設定より優先する。`0.0.0.0` や任意の手入力IPを使わない。信頼できる私設LAN専用であり、ゲストWi-Fiや不特定端末が参加するネットワークでは起動しない。HTTPでありHTTPSではないことを伝える。`bind_not_permitted` の場合だけ、同じモード省略コマンドを承認済みのsandbox外実行として1回再試行する。LAN IPが無い、`bind_failed`、またはいずれかの個別bindに失敗した場合は部分公開せず停止する。設定ファイルが欠落・破損・不正な場合は `preview_config_invalid` で停止し、別モードへ暗黙fallbackしない。
+返却JSONのtokenなし `share_urls` をユーザーへ渡す。未承認ブラウザは最小の「アクセス権なし」画面と「アクセスを申請」ボタンだけを受け取る。初回アクセス申請時だけ、ブラウザが生成したdevice/session raw資格情報をBrowser→serverの`application/json` request bodyへ送る。サーバーは受信直後にhash化し、その後の認証ではCookie request headerだけを使う。raw値はURL、HTTP response body/header、stdout、log、evidence、SQLiteへ残さない。保留申請は設定値の `access_request_ttl_minutes`（既定10分）で失効する。
 
-The plugin-root `preview-settings.json` sets `default_preview_mode` to `lan`. Omit `--mode` for the standard preview so the shared setting is used.
+agentは `access-requests list` の番号・申請ID・日時だけをHumanへ提示し、Humanが選んだ場合だけ `approve` / `reject` / `trusted-devices revoke` を `--user-approved` 付きで実行する。agentは独断で承認・拒否しない。`trusted-devices revoke` は同じ端末資格情報に紐づく全preview sessionを即時失効する。明示的な `--mode local|auto|tailscale|lan|off` は共有設定より優先する。`0.0.0.0` や任意の手入力IPを使わない。信頼できる私設LAN専用であり、ゲストWi-Fiや不特定端末が参加するネットワークでは起動しない。HTTPでありHTTPSではないことを伝える。`bind_not_permitted` の場合だけ、同じモード省略コマンドを承認済みのsandbox外実行として1回再試行する。LAN IPが無い、`bind_failed`、またはいずれかの個別bindに失敗した場合は部分公開せず停止する。設定ファイルが欠落・破損・不正な場合は `preview_config_invalid` で停止し、別モードへ暗黙fallbackしない。
+初回アクセス申請時だけdevice/sessionのraw値をBrowser→serverの`application/json` request bodyへ送り、その後の認証時はCookie request headerだけに送る。raw値はURL、HTTP response body/header、stdout、log、evidence、SQLiteには載せない。Browser生成が必要なためCookieは意図的に `HttpOnly` ではなく、未trustedのraw値は表示・ログ化しない。このHTTP方式は盗聴・改ざん・replayには耐えないため、その要件がある環境ではmTLSまたはTailscale ACLへ移行する。
+LANのagent `watch-comments` / `notify-update` はLAN HTTPへ接続せず、comments/indexのローカルファイル監視・revision判定だけを行う。ブラウザ側のpreview serverが既存のファイル監視で画面へ反映するため、agentからLAN HTTP通知がPushされないことは仕様である。
+LANの状態変更JSON（access request、コメント、画像レビュー、OCR、state、checklist、event）は `Content-Type: application/json` とsame-originの `Origin` / Fetch Metadataを必須とし、cross-origin・simple content type・Origin欠落をfail-closedで拒否する。local/tailscaleのagent CLI通知だけは既存互換のためOriginなしを許可し、LANではHTTP通知を行わない。
+
+The plugin-root `preview-settings.json` sets `default_preview_mode` to `local`. Omit `--mode` for the standard preview so the shared setting is used.
 
 ```bash
 python3 -m scripts.html_review_workbench.cli preview \
   --root <output-dir>
 ```
 
-Return the `share_urls` from the CLI JSON. Each URL contains a token only for the first request; the browser receives an authentication cookie and is redirected to a clean URL. Explicit `--mode local|auto|tailscale|lan|off` values override the shared setting. Do not use `0.0.0.0` or a manually supplied address. Use LAN mode only on a trusted private network, never guest Wi-Fi or a network with untrusted devices, and tell the user that it is HTTP rather than HTTPS. For `bind_not_permitted` only, retry the same mode-omitted preview command once in an approved environment outside the sandbox. If no LAN address is available, the error is `bind_failed`, or any individual bind fails, stop instead of exposing a partial listener set. Missing, malformed, or invalid settings must stop with `preview_config_invalid` and must not silently fall back to another mode.
+Return the token-free `share_urls` from the CLI JSON. An unapproved browser receives only a minimal access-denied page and an access-request button. Only the initial access request sends the browser-generated raw device/session credentials in the Browser-to-server `application/json` request body. The server hashes them immediately; subsequent authentication sends them only in the Cookie request header. Raw values never appear in URLs, HTTP response bodies or headers, stdout, logs, evidence, or SQLite. Pending requests expire after `access_request_ttl_minutes` (10 by default).
+
+The agent must show a Human the numbered output of `access-requests list` and may execute `approve`, `reject`, or `trusted-devices revoke` with `--user-approved` only after the Human selects it. The agent must never approve or reject on its own. `trusted-devices revoke` immediately invalidates every preview session bound to that device credential. Explicit `--mode local|auto|tailscale|lan|off` values override the shared setting. Do not use `0.0.0.0` or a manually supplied address. Use LAN mode only on a trusted private network, never guest Wi-Fi or a network with untrusted devices, and tell the user that it is HTTP rather than HTTPS. For `bind_not_permitted` only, retry the same mode-omitted preview command once in an approved environment outside the sandbox. If no LAN address is available, the error is `bind_failed`, or any individual bind fails, stop instead of exposing a partial listener set. Missing, malformed, or invalid settings must stop with `preview_config_invalid` and must not silently fall back to another mode.
+Only the initial access request sends raw device/session values in the Browser-to-server `application/json` request body; subsequent authentication sends them only in the HTTP request `Cookie` header. Raw values are never placed in URLs, HTTP response bodies, response headers, stdout, logs, evidence, or SQLite. Cookies are intentionally not `HttpOnly` because browser-side generation is required. Never display or log raw values from an untrusted browser. This HTTP design does not resist interception, tampering, or replay; environments requiring those properties must move to mTLS or Tailscale ACLs.
+For LAN sessions, the agent `watch-comments` and `notify-update` commands do not connect to LAN HTTP; they only monitor local comments/index files and perform local revision checks. The browser-side preview server's existing file watchers update the page, so the agent not pushing LAN HTTP notifications is intentional.
+LAN state-changing JSON endpoints (access request, comments, image review, OCR, state, checklist, and events) require `Content-Type: application/json` plus same-origin `Origin` / Fetch Metadata, and fail closed for cross-origin, simple content types, or missing Origin. Existing local/Tailscale agent CLI notifications may omit Origin for compatibility; LAN agent HTTP notification is disabled.
 <!-- END SHARED: lan-preview -->
 
 `preview` が `status: running` を返した場合、レビュー依頼の最終応答に `url` を必ず含める。ファイルパスだけで完了しない。標準では `--owner-pid` を渡さず、24時間アクセスが無い場合に idle timeout で自動停止させる。長寿命の所有プロセスが明確な場合だけ `--owner-pid <pid>` を使う。

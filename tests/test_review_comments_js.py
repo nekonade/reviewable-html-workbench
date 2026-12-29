@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -8,6 +11,63 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReviewCommentsJavaScriptTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "node is required for browser-export sanitizer test")
+    def test_browser_export_sanitizer_removes_real_review_metadata_and_markers(self) -> None:
+        script_path = ROOT / "templates/assets/publish-export.js"
+        markup = (
+            '<div><p data-review-requests="LEAK_ATTR">Visible body</p>'
+            '<script id="reviewRequestsData">'
+            '{"question":"LEAK_QUESTION","choice_response":"LEAK_CHOICE"}'
+            "</script>"
+            '<button class="cx review-position-marker" data-position-marker="" '
+            'data-comment="LEAK_MARKER"><span>7</span></button></div>'
+        )
+        program = (
+            "global.window = {};"
+            "const fs = require('fs');"
+            f"eval(fs.readFileSync({json.dumps(str(script_path))}, 'utf8'));"
+            f"process.stdout.write(window.reviewableWorkbenchPublish.stripReviewRuntimeMarkup({json.dumps(markup)}));"
+        )
+
+        result = subprocess.run(
+            ["node", "-e", program],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertIn("Visible body", result.stdout)
+        for secret in [
+            "LEAK_ATTR",
+            "LEAK_QUESTION",
+            "LEAK_CHOICE",
+            "LEAK_MARKER",
+            "reviewRequestsData",
+            "review-position-marker",
+            "data-position-marker",
+        ]:
+            self.assertNotIn(secret, result.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node is required for import ID validation test")
+    def test_standalone_import_rejects_invalid_choice_contract_ids(self) -> None:
+        script_path = ROOT / "templates/review-comments.js"
+        program = (
+            "const fs = require('fs');"
+            f"const source = fs.readFileSync({json.dumps(str(script_path))}, 'utf8');"
+            "const match = source.match(/const REVIEW_CONTRACT_ID = (\\/[^;]+\\/);/);"
+            "if (!match) process.exit(2);"
+            "const pattern = eval(match[1]);"
+            "const valid = ['decision_1', 'keep-option'];"
+            "const invalid = ['bad id', '.hidden', '日本語', 'x'.repeat(65)];"
+            "if (!valid.every((id) => pattern.test(id))) process.exit(3);"
+            "if (!invalid.every((id) => !pattern.test(id))) process.exit(4);"
+        )
+
+        subprocess.run(["node", "-e", program], check=True)
+        source = script_path.read_text(encoding="utf-8")
+        self.assertIn("isValidContractId(choice.request_id)", source)
+        self.assertIn("isValidContractId(option.id)", source)
+
     def test_review_comments_js_keeps_hardening_boundaries_visible(self) -> None:
         script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
         publish_script = (ROOT / "templates/assets/publish-export.js").read_text(encoding="utf-8")
@@ -62,6 +122,38 @@ class ReviewCommentsJavaScriptTest(unittest.TestCase):
         self.assertIn("clearDocumentSelectionForNonTextTarget()", script)
         self.assertIn('selectedText: image.getAttribute("alt")', script)
         self.assertIn("image.getBoundingClientRect()", script)
+
+    def test_image_review_saves_the_server_copy_path(self) -> None:
+        script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
+
+        self.assertIn('typeof body.copy_path !== "string"', script)
+        self.assertIn("relative_path: body.copy_path", script)
+
+    def test_image_context_menu_is_fixed_and_stacks_above_document_ui(self) -> None:
+        css = (ROOT / "templates/style.css").read_text(encoding="utf-8")
+        menu_start = css.index(".review-image-context-menu {")
+        menu_block = css[menu_start : css.index("}", menu_start) + 1]
+
+        self.assertIn("position: fixed;", menu_block)
+        self.assertIn("z-index: 10001;", menu_block)
+        self.assertIn("background: var(--paper);", menu_block)
+        self.assertIn("box-shadow: var(--sh-3);", menu_block)
+        self.assertIn(".review-image-context-menu[hidden] { display: none !important; }", css)
+        self.assertIn(".review-image-context-menu button:hover,", css)
+        self.assertIn(".review-image-context-menu button:focus-visible", css)
+
+    def test_image_context_menu_closes_when_published_or_dismissed(self) -> None:
+        script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
+        css = (ROOT / "templates/style.css").read_text(encoding="utf-8")
+
+        self.assertIn("function closeImageContextMenu()", script)
+        published_block = script[script.index("function setPublished") : script.index("function initTocScrollSpy")]
+        self.assertIn("if (on) {\n      closeImageContextMenu();", published_block)
+        self.assertIn("if (!imageContextMenu.root.contains(event.target)) {\n      closeImageContextMenu();", script)
+        self.assertIn("if (!imageContextMenu.root.hidden) {\n        event.preventDefault();\n        closeImageContextMenu();", script)
+        context_menu_block = script[script.index("function handleImageContextMenu") : script.index("function positionContextMenu")]
+        self.assertGreaterEqual(context_menu_block.count("closeImageContextMenu();"), 4)
+        self.assertIn("body.is-published .review-image-context-menu { display: none !important; }", css)
 
     def test_comment_click_links_highlight_and_margin_card(self) -> None:
         script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
@@ -420,6 +512,35 @@ class ReviewCommentsJavaScriptTest(unittest.TestCase):
         self.assertIn('class="rub-reload"', banner_block)
         self.assertIn('banner.querySelector(".rub-reload").addEventListener("click"', banner_block)
         self.assertIn("window.location.reload();", banner_block)
+
+    def test_ocr_success_does_not_classify_post_response_ui_errors_as_ocr_failure(self) -> None:
+        script = (ROOT / "templates/review-comments.js").read_text(encoding="utf-8")
+        ocr_block = script[script.index("async function runOcrForImage") : script.index("async function saveImageReview")]
+        api_block = ocr_block[: ocr_block.index("    // API成功後の本文反映")]
+        post_response_block = ocr_block[ocr_block.index("    // API成功後の本文反映") :]
+
+        self.assertIn("typeof body.text !== \"string\"", api_block)
+        self.assertIn("return;", api_block)
+        self.assertIn("let text = \"\";", ocr_block)
+        self.assertNotIn("showErrorBanner(t.ocrError", post_response_block)
+        self.assertIn("function toast(message)", script)
+        self.assertIn('notice.className = "pub-toast show";', script)
+
+
+    def test_image_review_thumbnail_resizes_with_comment_rail_width(self) -> None:
+        css = (ROOT / "templates/style.css").read_text(encoding="utf-8")
+        thumb_start = css.index(".image-review-thumb {")
+        thumb_block = css[thumb_start : css.index("}", thumb_start) + 1]
+        img_start = css.index(".image-review-thumb img {")
+        img_block = css[img_start : css.index("}", img_start) + 1]
+
+        self.assertIn(".image-review-thumb {", css)
+        self.assertIn(".image-review-thumb img {", css)
+        self.assertIn("width: 100%;", img_block)
+        self.assertIn("height: auto;", img_block)
+        self.assertIn("max-width: 100%;", img_block)
+        self.assertIn("object-fit: contain;", img_block)
+        self.assertIn("min-width: 0;", thumb_block)
 
 
 if __name__ == "__main__":

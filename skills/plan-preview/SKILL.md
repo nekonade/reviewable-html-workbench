@@ -84,7 +84,7 @@ Put the full markdown plan text that will appear in `<proposed_plan>` into `sour
 ## CLI手順
 
 1. renderer repo root を作業ディレクトリにする。現在のチャットやworkspaceのcwdをrepo rootとして扱わない。
-2. payloadを標準入力で渡して、次を実行する。`--mode` を省略するとplugin rootの `preview-settings.json` を読み、既定の認証付きLAN modeを使う。
+2. payloadを標準入力で渡して、次を実行する。`--mode` を省略するとplugin rootの `preview-settings.json` を読み、既定のローカル modeを使う。
 
 ```bash
 python3 -m scripts.html_review_workbench.cli plan-preview --payload - --ttl 1800
@@ -108,7 +108,7 @@ Plan preview: unavailable (<short reason>)
 
 ## CLI Workflow
 
-Run the CLI from the renderer repo root. Pass the plan payload through standard input with `python3 -m scripts.html_review_workbench.cli plan-preview --payload - --ttl 1800`. Omitting `--mode` uses the plugin-root shared setting, which defaults to authenticated LAN. Explicit `local`, `auto`, `tailscale`, or `lan` overrides it; `plan-preview` does not accept `off`, so skip this skill when no plan preview is wanted. Invalid settings fail with `preview_config_invalid` without a silent fallback. On success, insert `Plan preview: <url>` into `<proposed_plan>`. On failure, do not block the plan; insert `Plan preview: unavailable (<short reason>)`. The returned `stop_command` is for agent cleanup and normally should not be handed to the user.
+Run the CLI from the renderer repo root. Pass the plan payload through standard input with `python3 -m scripts.html_review_workbench.cli plan-preview --payload - --ttl 1800`. Omitting `--mode` uses the plugin-root shared setting, which defaults to local mode. Explicit `local`, `auto`, `tailscale`, or `lan` overrides it; `plan-preview` does not accept `off`, so skip this skill when no plan preview is wanted. Invalid settings fail with `preview_config_invalid` without a silent fallback. On success, insert `Plan preview: <url>` into `<proposed_plan>`. On failure, do not block the plan; insert `Plan preview: unavailable (<short reason>)`. The returned `stop_command` is for agent cleanup and normally should not be handed to the user.
 
 ## 計画本文との関係
 
@@ -128,7 +128,7 @@ The authoritative implementation plan is the `<proposed_plan>` text, not the pre
 - Plan Mode の前にhookを自動追加しない。
 - `output/` やplugin cacheにpreview成果物を残さない。
 - 外部アップロードを使わない。
-- モード省略時は共有設定の認証付きLANを使う。Tailscaleを使う場合だけ `--mode auto` または `--mode tailscale` を明示する。
+- モード省略時は共有設定を使う。初期値はローカルで、LAN共有には `--mode lan` を指定する。Tailscaleを使う場合だけ `--mode auto` または `--mode tailscale` を明示する。
 - preview URLを正式な実装基準として扱わない。
 
 ## Guards

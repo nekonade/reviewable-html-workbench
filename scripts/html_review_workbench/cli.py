@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +39,7 @@ from scripts.html_review_workbench.preview_server import (
 from scripts.html_review_workbench.resolution_gate import check_gate as run_check_gate
 from scripts.html_review_workbench.resolution_gate import try_check_gate
 from scripts.html_review_workbench.validate_bundle import validate_bundle
+from scripts.html_review_workbench.access_registry import AccessRegistry, AccessRegistryError, default_registry_path
 
 
 def _fail(exc: Exception, **extra: object) -> int:
@@ -66,20 +68,19 @@ def active_session_base_url(root: Path) -> str | None:
 def active_session_transport(
     root: Path,
     requested_url: str | None = None,
-) -> tuple[str, str | None] | None:
-    """active sessionの接続先と、同一LAN sessionに限った認証tokenを返す。"""
+) -> str | None:
+    """local/tailscaleのagent HTTP接続先だけを返す。LANではNoneを返す。"""
 
     from scripts.html_review_workbench.preview_server import (
         SESSION_ID_RE,
         find_active_session,
-        read_session_auth_token,
     )
     from scripts.html_review_workbench.preview_host_resolve import is_rfc1918_lan_ipv4
 
     resolved_root = root.resolve()
     session = find_active_session(resolved_root)
     if session is None:
-        return (requested_url, None) if requested_url else None
+        return requested_url if requested_url else None
     bind = session.get("bind")
     port = session.get("port")
     if (
@@ -91,7 +92,7 @@ def active_session_transport(
         return None
     base_url = f"http://{bind}:{port}"
     if session.get("mode") != "lan":
-        return requested_url or base_url, None
+        return requested_url or base_url
 
     binds_value = session.get("binds")
     session_id = session.get("session_id")
@@ -132,13 +133,19 @@ def active_session_transport(
             "requested URL does not match the active LAN preview session",
             error_code="preview_url_not_allowed",
         )
-    token = read_session_auth_token(resolved_root, session)
-    if token is None:
-        raise PreviewConfigurationError(
-            "LAN preview credentials are unavailable",
-            error_code="preview_auth_unavailable",
-        )
-    return target_url, token
+    # LAN sessionはagent HTTP操作を行わず、ローカルファイル監視へ切り替える。
+    return None
+
+
+def active_session_mode(root: Path) -> str | None:
+    """active previewのモードだけを返す。資格情報やLAN URLは返さない。"""
+    from scripts.html_review_workbench.preview_server import find_active_session
+
+    session = find_active_session(root.resolve())
+    if session is None:
+        return None
+    mode = session.get("mode")
+    return mode if isinstance(mode, str) else None
 
 
 def build_model(args: argparse.Namespace) -> int:
@@ -160,7 +167,7 @@ def render(args: argparse.Namespace) -> int:
     output_path = Path(args.output)
     try:
         index_path = render_bundle(Path(args.model), output_path)
-    except CommentStoreError as exc:
+    except (OSError, ValueError, CommentStoreError) as exc:
         return _fail(exc)
     print(index_path)
     _check_render_gate(output_path)
@@ -252,10 +259,22 @@ def preview(args: argparse.Namespace) -> int:
             idle_timeout=args.idle_timeout,
             owner_grace=args.owner_grace,
             port=args.port,
+            disable_image_editor_launch=getattr(args, "disable_image_editor_launch", False),
         )
     except PreviewConfigurationError as exc:
         return _fail(exc, mode=args.mode)
-    print(json.dumps(session.to_payload(), ensure_ascii=False))
+    print(json.dumps(session.to_payload(), ensure_ascii=False), flush=True)
+    # Broker経路だけは、secret FDを保持したままserver終了まで同じchildで待機する。
+    # UI-only previewは従来どおりsession情報を返してCLIを終了する。
+    broker_fd = os.environ.get("SECRET_BROKER_ATTESTATION_FD")
+    if broker_fd is not None:
+        process = getattr(session, "process", None)
+        if process is None or not hasattr(process, "wait"):
+            return _fail(PreviewConfigurationError("Broker preview process is unavailable"))
+        try:
+            return int(process.wait())
+        except (OSError, ValueError):
+            return _fail(PreviewConfigurationError("Broker preview process wait failed"))
     return 0
 
 
@@ -340,13 +359,11 @@ def _publish_comment_updated(root: Path, thread_id: str) -> None:
         return
     if transport is None:
         return
-    url, auth_token = transport
     try:
         post_event(
-            url,
+            transport,
             "comment_updated",
             {"source": "agent", "thread_id": thread_id},
-            auth_token=auth_token,
         )
     except (ConnectionRefusedError, ConnectionResetError, OSError, ValueError, json.JSONDecodeError):
         return
@@ -366,8 +383,10 @@ def check_gates(args: argparse.Namespace) -> int:
 
 
 def watch_comments(args: argparse.Namespace) -> int:
-    from scripts.html_review_workbench.watch_comments import run_watch
+    from scripts.html_review_workbench.watch_comments import run_local_watch, run_watch
     root = Path(args.root).resolve()
+    if active_session_mode(root) == "lan":
+        return run_local_watch(root)
     try:
         transport = active_session_transport(root, args.url)
     except PreviewConfigurationError as exc:
@@ -375,13 +394,14 @@ def watch_comments(args: argparse.Namespace) -> int:
     if transport is None:
         print(json.dumps({"status": "failed", "error": "no active preview session found"}, ensure_ascii=False))
         return 2
-    url, auth_token = transport
-    return run_watch(url, root=root, auth_token=auth_token)
+    return run_watch(transport, root=root)
 
 
 def notify_update(args: argparse.Namespace) -> int:
-    from scripts.html_review_workbench.watch_comments import send_notify
+    from scripts.html_review_workbench.watch_comments import send_local_notify, send_notify
     root = Path(args.root).resolve()
+    if active_session_mode(root) == "lan":
+        return send_local_notify(root, message=args.message)
     try:
         transport = active_session_transport(root, args.url)
     except PreviewConfigurationError as exc:
@@ -389,8 +409,81 @@ def notify_update(args: argparse.Namespace) -> int:
     if transport is None:
         print(json.dumps({"status": "failed", "error": "no active preview session found"}, ensure_ascii=False))
         return 2
-    url, auth_token = transport
-    return send_notify(url, message=args.message, auth_token=auth_token)
+    return send_notify(transport, message=args.message)
+
+
+def _registry_from_args(args: argparse.Namespace) -> AccessRegistry:
+    from scripts.html_review_workbench.preview_settings import load_preview_settings
+
+    if getattr(args, "db", None):
+        raise AccessRegistryError("database path override is disabled")
+    settings = load_preview_settings()
+    return AccessRegistry(
+        default_registry_path(),
+        trusted_ttl_days=settings.trusted_browser_ttl_days,
+        access_request_ttl_minutes=settings.access_request_ttl_minutes,
+    )
+
+
+def _registry_item_payload(index: int, item: object) -> dict[str, object]:
+    return {
+        "number": index,
+        "request_id": item.request_id,
+        "requested_at": item.requested_at,
+        "expires_at": item.expires_at,
+    }
+
+
+def access_requests_list(args: argparse.Namespace) -> int:
+    try:
+        registry = _registry_from_args(args)
+        items = registry.list_pending()
+    except AccessRegistryError as exc:
+        return _fail(exc)
+    print(json.dumps([_registry_item_payload(i, item) for i, item in enumerate(items, 1)], ensure_ascii=False))
+    return 0
+
+
+def access_requests_approve(args: argparse.Namespace) -> int:
+    if not args.user_approved:
+        return _fail(AccessRegistryError("--user-approved is required"))
+    try:
+        _registry_from_args(args).approve(request_id=args.request_id, requested_at=args.requested_at)
+    except AccessRegistryError as exc:
+        return _fail(exc)
+    print(json.dumps({"status": "approved", "request_id": args.request_id}, ensure_ascii=False))
+    return 0
+
+
+def access_requests_reject(args: argparse.Namespace) -> int:
+    if not args.user_approved:
+        return _fail(AccessRegistryError("--user-approved is required"))
+    try:
+        _registry_from_args(args).reject(request_id=args.request_id, requested_at=args.requested_at)
+    except AccessRegistryError as exc:
+        return _fail(exc)
+    print(json.dumps({"status": "rejected", "request_id": args.request_id}, ensure_ascii=False))
+    return 0
+
+
+def trusted_devices_list(args: argparse.Namespace) -> int:
+    try:
+        items = _registry_from_args(args).list_trusted()
+    except AccessRegistryError as exc:
+        return _fail(exc)
+    print(json.dumps([_registry_item_payload(i, item) for i, item in enumerate(items, 1)], ensure_ascii=False))
+    return 0
+
+
+def trusted_devices_revoke(args: argparse.Namespace) -> int:
+    if not args.user_approved:
+        return _fail(AccessRegistryError("--user-approved is required"))
+    try:
+        _registry_from_args(args).revoke(request_id=args.request_id)
+    except AccessRegistryError as exc:
+        return _fail(exc)
+    print(json.dumps({"status": "revoked", "request_id": args.request_id}, ensure_ascii=False))
+    return 0
 
 
 @dataclass(frozen=True)
@@ -474,6 +567,13 @@ _COMMAND_SPECS: tuple[_CommandSpec, ...] = (
                 kwargs={"type": float, "default": DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS},
             ),
             _CommandArg("--owner-grace", kwargs={"type": float, "default": 300.0}),
+            _CommandArg(
+                "--disable-image-editor-launch",
+                kwargs={
+                    "action": "store_true",
+                    "help": "Disable image editor launch for tests and verification only.",
+                },
+            ),
             _CommandArg(
                 "--port",
                 kwargs={
@@ -593,6 +693,26 @@ def build_parser() -> argparse.ArgumentParser:
         for arg in spec.args:
             command_parser.add_argument(arg.flag, required=arg.required, **(arg.kwargs or {}))
         command_parser.set_defaults(func=spec.handler)
+
+    access_parser = subparsers.add_parser("access-requests", help="Manage LAN preview access requests.")
+    access_subparsers = access_parser.add_subparsers(dest="access_command", required=True)
+    access_list = access_subparsers.add_parser("list", help="List pending requests.")
+    access_list.set_defaults(func=access_requests_list)
+    for action, handler in (("approve", access_requests_approve), ("reject", access_requests_reject)):
+        action_parser = access_subparsers.add_parser(action)
+        action_parser.add_argument("--request-id", required=True)
+        action_parser.add_argument("--requested-at", required=True)
+        action_parser.add_argument("--user-approved", action="store_true")
+        action_parser.set_defaults(func=handler)
+
+    trusted_parser = subparsers.add_parser("trusted-devices", help="Manage trusted LAN preview devices.")
+    trusted_subparsers = trusted_parser.add_subparsers(dest="trusted_command", required=True)
+    trusted_list = trusted_subparsers.add_parser("list", help="List trusted devices.")
+    trusted_list.set_defaults(func=trusted_devices_list)
+    trusted_revoke = trusted_subparsers.add_parser("revoke")
+    trusted_revoke.add_argument("--request-id", required=True)
+    trusted_revoke.add_argument("--user-approved", action="store_true")
+    trusted_revoke.set_defaults(func=trusted_devices_revoke)
 
     return parser
 

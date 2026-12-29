@@ -12,7 +12,7 @@
 
 ## スクリプトが確認すること
 
-`scripts/human-test/document-reload-notification-local-rehearsal.sh` は、内容hashによる重複抑止、途中書込みのデバウンス、コメント更新との分離、初回SSE接続での過去イベント非再生、明示cursorによる再接続互換、local／Tailscale／LANの既存認証・構造を自動テストします。ブラウザ上の見た目と実際のクリックは自動化しません。
+`scripts/human-test/document-reload-notification-local-rehearsal.sh` は、内容hashによる重複抑止、途中書込みのデバウンス、コメント更新との分離、初回SSE接続での過去イベント非再生、明示cursorによる再接続互換、local／Tailscale／LANの端末承認構造を自動テストします。ブラウザ上の見た目と実際のクリックは自動化しません。
 
 ## 準備
 
@@ -47,7 +47,7 @@
 ## NGのときにAIへ渡すもの
 
 - 失敗した手順番号と、画面に通知が表示された／されなかった時刻。
-- `notify-update` のJSON出力。LAN共有URLのtokenは伏せてください。
+- `notify-update` のJSON出力。端末・セッション資格情報は記録しないでください。
 - ブラウザ名とバージョン、通知が再表示された場合はリロード直後から10秒間の画面収録。
 - `scripts/human-test/document-reload-notification-local-rehearsal.sh` が返したevidenceディレクトリの絶対パス。
 

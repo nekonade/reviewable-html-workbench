@@ -26,7 +26,7 @@ def _render_block(
     return (
         '<section class="review-block" '
         f'id="{block_id}" data-review-block="{block_id}" '
-        f'data-block-type="{block_type}" data-review-required="{review_attr}">\n'
+        f'data-block-type="{block_type}" data-review-required="{review_attr}" tabindex="0">\n'
         f"{title_html}\n"
         f"{content_html}\n"
         "</section>"

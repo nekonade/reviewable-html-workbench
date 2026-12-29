@@ -103,13 +103,15 @@ class ModelBuilderTest(unittest.TestCase):
             )
 
             self.assertEqual(build.stdout.strip(), str(model_path))
-            render_bundle(model_path, bundle_dir)
-            result = validate_bundle(bundle_dir)
-
-            self.assertTrue(result.ok, result.errors)
-            html = (bundle_dir / "index.html").read_text(encoding="utf-8")
-            self.assertIn("Source capture draft", html)
-            self.assertIn("Client -&gt; API -&gt; Database", html)
+            import json as _json_v5
+            draft = _json_v5.loads(model_path.read_text(encoding="utf-8"))
+            # build-modelはdraft保存が仕様でありfinalではないことを維持する。
+            self.assertEqual(draft["metadata"]["planner"], "source-capture-draft")
+            self.assertTrue(draft["metadata"]["final_model_required"])
+            # draftのまま最終renderへ渡すとquality gateが拒否することが仕様である。
+            with self.assertRaises(ValueError) as _ctx_v5:
+                render_bundle(model_path, bundle_dir)
+            self.assertIn("source-capture draft is not a final", str(_ctx_v5.exception))
 
     def test_attach_image_enables_rendering_generated_image(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -14,8 +14,8 @@ from scripts.html_review_workbench.ingest_review import DEFAULT_STATE_PATH, clas
 @dataclass(frozen=True)
 class GateResult:
     gate: str
-    blocking_threads: list[dict[str, str]]
-    resolved_actionable: list[dict[str, str]]
+    blocking_threads: list[dict[str, Any]]
+    resolved_actionable: list[dict[str, Any]]
     error_code: str | None = None
 
     def to_payload(self) -> dict[str, Any]:
@@ -60,18 +60,26 @@ def check_gate(
             error_code="review_not_verified",
         )
 
-    blocking: list[dict[str, str]] = []
-    resolved_actionable: list[dict[str, str]] = []
+    blocking: list[dict[str, Any]] = []
+    resolved_actionable: list[dict[str, Any]] = []
 
     for thread in payload.get("comments", []):
+        if thread.get("draft") is True:
+            # 下書きは保存されるまでレビュー取り込み・解決ゲートの対象外
+            continue
         thread_id = thread.get("id", "")
         status = thread.get("status", "")
-        classification = _get_classification(thread, state)
+        classification_entry = _get_classification_entry(thread, state)
+        classification = classification_entry.get("classification", "")
 
         if classification == "needs_clarification" and status != "resolved":
             blocking.append({"thread_id": thread_id, "status": status})
         elif classification == "actionable" and status == "resolved":
-            resolved_actionable.append({"thread_id": thread_id})
+            item: dict[str, Any] = {"thread_id": thread_id}
+            choice_response = classification_entry.get("choice_response")
+            if isinstance(choice_response, dict):
+                item["choice_response"] = choice_response
+            resolved_actionable.append(item)
 
     gate = "blocked" if blocking else "open"
     return GateResult(
@@ -92,13 +100,15 @@ def try_check_gate(
         return None
 
 
-def _get_classification(thread: dict[str, Any], state: dict[str, Any] | None) -> str:
-    """Return the classification for a thread, using state cache or live classify."""
+def _get_classification_entry(thread: dict[str, Any], state: dict[str, Any] | None) -> dict[str, Any]:
+    """state cacheを使い、choice snapshotがある場合は最新threadから再分類する。"""
+    if isinstance(thread.get("choice_response"), dict):
+        return classify_thread(thread)
     if state:
         for entry in state.get("classifications", []):
-            if entry.get("comment_id") == thread.get("id"):
-                return entry.get("classification", "")
-    return classify_thread(thread).get("classification", "needs_clarification")
+            if isinstance(entry, dict) and entry.get("comment_id") == thread.get("id"):
+                return entry
+    return classify_thread(thread)
 
 
 def _load_state(root: Path, state_path: str) -> dict[str, Any] | None:

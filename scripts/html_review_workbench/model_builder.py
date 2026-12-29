@@ -73,6 +73,7 @@ def build_model(
         "summary": "Source-capture draft for agent-designed reviewable HTML output.",
         "generated_at": now_iso(),
         "metadata": {
+            "trusted_html": False,
             "source": str(source_path) if source_path is not None else "inline",
             "planner": "source-capture-draft",
             "final_model_required": True,

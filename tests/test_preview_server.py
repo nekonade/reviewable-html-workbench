@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts.html_review_workbench.preview_server import (
@@ -23,17 +24,51 @@ from scripts.html_review_workbench.preview_server import (
     start_preview,
 )
 from scripts.html_review_workbench.event_bus import EventBus
-from scripts.html_review_workbench.preview_runtime import _resolve_sse_cursor
+from scripts.html_review_workbench.preview_runtime import (
+    ReviewPreviewHandler,
+    _resolve_ocr_api_key,
+    _resolve_sse_cursor,
+)
 from scripts.html_review_workbench.preview_host_resolve import (
     ENV_TAILSCALE_BIN,
     ENV_TAILSCALE_IP,
     detect_tailscale_ipv4,
 )
+from scripts.html_review_workbench.ocr import OcrResult
 
 
 class _FakeReadyProcess:
     def __init__(self, line: bytes) -> None:
         self.stdout = io.BytesIO(line)
+
+
+def _write_registered_image_fixture(root: Path) -> Path:
+    """renderer manifestと表示中HTMLを含む最小の画像bundleを作る。"""
+    images_dir = root / "assets" / "images"
+    images_dir.mkdir(parents=True)
+    source = images_dir / "sample.png"
+    source.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+    (root / "index.html").write_text(
+        '<h1>Preview</h1><img src="assets/images/sample.png">',
+        encoding="utf-8",
+    )
+    (root / "renderer-manifest.json").write_text(
+        json.dumps(
+            {
+                "document": {"id": "example-review"},
+                "image_assets": [
+                    {
+                        "image_id": "img-block-1",
+                        "path": "assets/images/sample.png",
+                        "extension": "png",
+                        "mime": "image/png",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return source
 
 
 class PreviewServerTest(unittest.TestCase):
@@ -140,6 +175,23 @@ class PreviewServerTest(unittest.TestCase):
                 self.assertIsNotNone(session.process)
                 session.process.terminate()
                 session.process.wait(timeout=5)
+
+    def test_start_preview_passes_image_editor_disable_flag_to_child(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<h1>Preview</h1>", encoding="utf-8")
+            process = SimpleNamespace(pid=51234)
+            with patch(
+                "scripts.html_review_workbench.preview_server.subprocess.Popen",
+                return_value=process,
+            ) as popen, patch(
+                "scripts.html_review_workbench.preview_server._wait_for_ready_signal",
+                return_value=54321,
+            ):
+                start_preview(root, "local", idle_timeout=0, disable_image_editor_launch=True)
+
+            command = popen.call_args.args[0]
+            self.assertIn("--disable-image-editor-launch", command)
 
     def test_preview_default_idle_timeout_is_24_hours(self) -> None:
         from scripts.html_review_workbench.cli import build_parser
@@ -484,6 +536,72 @@ class PreviewServerTest(unittest.TestCase):
                 session.process.terminate()
                 session.process.wait(timeout=5)
 
+    def test_preview_server_rejects_invalid_position_and_choice_payloads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text("<h1>Preview</h1>", encoding="utf-8")
+            (root / "renderer-manifest.json").write_text(
+                json.dumps({"document": {"id": "doc-preview"}}),
+                encoding="utf-8",
+            )
+            base_thread = {
+                "id": "cmt-invalid",
+                "document_id": "doc-preview",
+                "block_id": "overview",
+                "selected_text": "",
+                "prefix": "",
+                "suffix": "text",
+                "anchor": {"kind": "position", "offset": 0, "unit": "code-point"},
+                "comment": "改行してください。",
+                "status": "needs_agent_review",
+                "created_at": "2026-08-09T00:00:00+09:00",
+                "replies": [],
+            }
+            invalid_position = {
+                "schema_version": "1.0",
+                "document_id": "doc-preview",
+                "comments": [base_thread],
+            }
+            invalid_choice_thread = dict(base_thread)
+            invalid_choice_thread.update(
+                {
+                    "selected_text": "text",
+                    "anchor": {"start": 0, "end": 4},
+                    "comment": "",
+                    "choice_response": {
+                        "request_id": "decision",
+                        "question": "選択してください",
+                        "selection_mode": "single",
+                        "options": [{"id": "adopt", "label": "採用"}],
+                        "selected_option_ids": ["missing"],
+                    },
+                }
+            )
+            invalid_choice = {
+                "schema_version": "1.0",
+                "document_id": "doc-preview",
+                "comments": [invalid_choice_thread],
+            }
+
+            session = start_preview(root, "local", owner_pid=os.getpid(), idle_timeout=0)
+            try:
+                comments_url = session.url.replace("/index.html", "/annotations/comments.json")
+                for payload in (invalid_position, invalid_choice):
+                    request = urllib.request.Request(
+                        comments_url,
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="PUT",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as raised:
+                        urllib.request.urlopen(request, timeout=5)
+                    self.assertEqual(raised.exception.code, 400)
+                self.assertFalse((root / "annotations/comments.json").exists())
+            finally:
+                self.assertIsNotNone(session.process)
+                session.process.terminate()
+                session.process.wait(timeout=5)
+
     def test_preview_server_rejects_mismatched_comment_document_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -585,6 +703,194 @@ class PreviewServerTest(unittest.TestCase):
                 self.assertIsNotNone(restarted.process)
                 restarted.process.terminate()
                 restarted.process.wait(timeout=5)
+
+    def test_preview_server_image_review_endpoint_copies_registered_image(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = _write_registered_image_fixture(root)
+
+            session = start_preview(
+                root,
+                "local",
+                owner_pid=os.getpid(),
+                idle_timeout=0,
+                disable_image_editor_launch=True,
+            )
+            try:
+                image_review_url = session.url.replace("/index.html", "/annotations/image-reviews")
+                request = urllib.request.Request(
+                    image_review_url,
+                    data=json.dumps(
+                        {"image_id": "img-block-1"}
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    body = json.loads(response.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+                self.assertTrue(body["copy_path"].startswith("annotations/image-reviews/"))
+                copy = root / body["copy_path"]
+                self.assertTrue(copy.is_file())
+                self.assertEqual(copy.read_bytes(), source.read_bytes())
+                self.assertFalse(body["launched"])
+            finally:
+                self.assertIsNotNone(session.process)
+                session.process.terminate()
+                session.process.wait(timeout=5)
+
+    def test_ocr_handler_returns_success_payload_for_successful_api_response(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_path = root / "annotations" / "image-reviews" / "img_abc123.png"
+            copy_path.parent.mkdir(parents=True)
+            copy_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+            sidecar = copy_path.with_suffix(".json")
+            sidecar.write_text(
+                json.dumps(
+                    {
+                        "image_id": "img-block-1",
+                        "source_path": "assets/images/sample.png",
+                        "extension": "png",
+                        "mime": "image/png",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sidecar.chmod(0o600)
+            request_body = json.dumps(
+                {
+                    "image_id": "img-block-1",
+                    "relative_path": "annotations/image-reviews/img_abc123.png",
+                }
+            ).encode("utf-8")
+            handler = object.__new__(ReviewPreviewHandler)
+            handler.root = root.resolve()
+            handler.rfile = io.BytesIO(request_body)
+            handler.headers = {"Content-Length": str(len(request_body))}
+
+            with patch(
+                "scripts.html_review_workbench.preview_runtime.load_preview_settings",
+                return_value=SimpleNamespace(secret_broker_profile="profile", gemini_model="gemini-test"),
+            ), patch(
+                "scripts.html_review_workbench.preview_runtime._resolve_ocr_api_key",
+                return_value="secret-key",
+            ), patch(
+                "scripts.html_review_workbench.preview_runtime.run_ocr",
+                return_value=OcrResult(text="右下 : コメント", model="gemini-test"),
+            ) as run_ocr, patch.object(handler, "_send_json") as send_json:
+                handler._handle_ocr_post()
+
+            payload = send_json.call_args.args[0]
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["text"], "右下 : コメント")
+            self.assertEqual(payload["model"], "gemini-test")
+            run_ocr.assert_called_once_with(
+                copy_path.resolve(),
+                api_key="secret-key",
+                model="gemini-test",
+            )
+
+    def test_ocr_key_resolution_passes_configured_profile_to_secret_reader(self) -> None:
+        with patch(
+            "scripts.html_review_workbench.ocr.resolve_gemini_api_key",
+            return_value="test-key",
+        ) as resolve_key:
+            self.assertEqual(_resolve_ocr_api_key("reviewable-html-workbench"), "test-key")
+        resolve_key.assert_called_once_with(profile_id="reviewable-html-workbench")
+
+    def test_image_review_handler_disables_editor_launch_for_owner_side_verification(self) -> None:
+        """owner側の検証フラグではコピーだけ作り、画像編集ソフトを起動しない。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_registered_image_fixture(root)
+            request_body = json.dumps({"image_id": "img-block-1"}).encode("utf-8")
+            handler = object.__new__(ReviewPreviewHandler)
+            handler.root = root.resolve()
+            handler.disable_image_editor_launch = True
+            handler.session_id = None
+            handler.server = SimpleNamespace(server_address=("127.0.0.1", 8765))
+            handler.rfile = io.BytesIO(request_body)
+            handler.headers = {"Content-Length": str(len(request_body))}
+
+            with patch("scripts.html_review_workbench.image_review.subprocess.run") as run, patch.object(
+                handler, "_send_json"
+            ) as send_json:
+                handler._handle_image_review_post()
+
+            payload = send_json.call_args.args[0]
+            self.assertTrue(payload["ok"])
+            self.assertFalse(payload["launched"])
+            self.assertIn("warning", payload)
+            self.assertIn("保持", payload["warning"])
+            self.assertTrue((root / payload["copy_path"]).is_file())
+            run.assert_not_called()
+
+    def test_image_review_handler_launches_editor_from_http_when_enabled(self) -> None:
+        """標準起動では設定appで実レビューコピーを開く。実openはモック化する。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_registered_image_fixture(root)
+            request_body = json.dumps({"image_id": "img-block-1"}).encode("utf-8")
+            handler = object.__new__(ReviewPreviewHandler)
+            handler.root = root.resolve()
+            handler.disable_image_editor_launch = False
+            handler.session_id = None
+            handler.server = SimpleNamespace(server_address=("127.0.0.1", 8765))
+            handler.rfile = io.BytesIO(request_body)
+            handler.headers = {"Content-Length": str(len(request_body))}
+
+            with patch("scripts.html_review_workbench.image_review.subprocess.run") as run, patch.object(
+                handler, "_send_json"
+            ) as send_json:
+                run.return_value = subprocess.CompletedProcess(args=["/usr/bin/open"], returncode=0, stdout="", stderr="")
+                handler._handle_image_review_post()
+
+            payload = send_json.call_args.args[0]
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["launched"])
+            self.assertNotIn("warning", payload)
+            copy_abs = str((root / payload["copy_path"]).resolve())
+            run.assert_called_once()
+            self.assertEqual(
+                run.call_args.args[0],
+                ["/usr/bin/open", "-a", "CLIP STUDIO PAINT.app", copy_abs],
+            )
+            self.assertFalse(run.call_args.kwargs.get("shell"))
+            self.assertEqual(run.call_args.kwargs.get("timeout"), 30)
+
+    def test_preview_server_image_review_ignores_client_path_and_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = _write_registered_image_fixture(root)
+            hidden = root / "assets" / "images" / "hidden.png"
+            hidden.write_bytes(b"\x89PNG\r\n\x1a\n" + b"hidden")
+
+            session = start_preview(root, "local", owner_pid=os.getpid(), idle_timeout=0, disable_image_editor_launch=True)
+            try:
+                image_review_url = session.url.replace("/index.html", "/annotations/image-reviews")
+                request = urllib.request.Request(
+                    image_review_url,
+                    data=json.dumps(
+                        {
+                            "image_id": "img-block-1",
+                            "relative_path": "../outside.png",
+                            "extension": "txt",
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    body = json.loads(response.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+                copy = root / body["copy_path"]
+                self.assertEqual(copy.read_bytes(), source.read_bytes())
+                self.assertFalse((root / "annotations" / "image-reviews" / hidden.name).exists())
+            finally:
+                self.assertIsNotNone(session.process)
+                session.process.terminate()
+                session.process.wait(timeout=5)
 
     def test_document_update_post_is_no_op_until_index_content_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

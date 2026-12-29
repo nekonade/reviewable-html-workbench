@@ -221,7 +221,10 @@ class RenderPaletteIntegrationTest(unittest.TestCase):
             )
             with self.assertRaises(ValueError) as ctx:
                 render_bundle(model_path, Path(tmp) / "out")
-            self.assertIn("palette validation failed", str(ctx.exception))
+            message = str(ctx.exception)
+            self.assertIn("document model quality validation failed", message)
+            self.assertIn("contrast", message)
+            self.assertIn("brand", message)
 
 
 class CheckModelPaletteTest(unittest.TestCase):

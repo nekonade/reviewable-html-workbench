@@ -1,3 +1,3 @@
 """Shared implementation for Reviewable HTML Workbench skills."""
 
-__version__ = "1.9.0"
+__version__ = "1.24.7"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
-import hmac
+import ipaddress
 import json
 import re
 import signal
@@ -16,7 +16,7 @@ from functools import partial
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import urlparse
 
 from scripts.html_review_workbench.comment_store import (
     CommentStore,
@@ -25,11 +25,50 @@ from scripts.html_review_workbench.comment_store import (
 )
 from scripts.html_review_workbench.common import pid_is_alive
 from scripts.html_review_workbench.event_bus import EventBus, format_sse
+from scripts.html_review_workbench.image_review import (
+    ImageReviewError,
+    create_image_review_from_registered_asset,
+    open_image_review_copy,
+    resolve_image_review_copy,
+)
+from scripts.html_review_workbench.ocr import OcrError, run_ocr
+from scripts.html_review_workbench.preview_settings import PreviewConfigurationError, load_preview_settings
+from scripts.html_review_workbench.access_registry import (
+    AccessRegistry,
+    AccessRegistryCapacityError,
+    AccessRegistryError,
+    DEVICE_COOKIE_NAME,
+    REQUEST_ID_RE,
+)
 
 DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
+MAX_JSON_BODY_BYTES = 1024 * 1024
+MAX_ACCESS_REQUEST_BODY_BYTES = 1024
+ACCESS_REQUEST_RATE_WINDOW_SECONDS = 60.0
+ACCESS_REQUEST_RATE_LIMIT = 10
+# 認証済みpreviewにも同一origin境界を適用する。inlineはRHWのレビュー操作部品
+# に必要だが、外部への接続・送信・埋め込みは許可しない。
+PREVIEW_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self'; "
+    "form-action 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-src 'none'"
+)
 
 
 STATE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+class RequestBodyTooLargeError(CommentStoreError):
+    """JSON HTTP body exceeds the default bounded request size."""
+
+    def __init__(self) -> None:
+        super().__init__("request body is too large", error_code="request_body_too_large")
 
 
 class DocumentRevisionTracker:
@@ -122,8 +161,12 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
     checklist_route = "/annotations/checklist-state.json"
     state_route_prefix = "/annotations/state/"
     events_route = "/events"
+    image_review_route = "/annotations/image-reviews"
+    ocr_route = "/annotations/ocr"
     _last_activity: float = 0.0
     _lock = threading.Lock()
+    _access_rate_lock = threading.Lock()
+    _access_rate_buckets: dict[str, tuple[float, int]] = {}
 
     @classmethod
     def touch_activity(cls) -> None:
@@ -142,14 +185,18 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
         *args: object,
         root: Path,
         event_bus: EventBus,
-        auth_token: str | None = None,
+        session_id: str | None = None,
+        access_registry: AccessRegistry | None = None,
         document_revision_tracker: DocumentRevisionTracker | None = None,
+        disable_image_editor_launch: bool = False,
         **kwargs: object,
     ) -> None:
         self.root = root.resolve()
         self.store = CommentStore(self.root)
         self.event_bus = event_bus
-        self.auth_token = auth_token
+        self.session_id = session_id
+        self.access_registry = access_registry
+        self.disable_image_editor_launch = disable_image_editor_launch
         self.document_revision_tracker = document_revision_tracker or DocumentRevisionTracker(
             self.root,
             event_bus,
@@ -159,13 +206,32 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", PREVIEW_CSP)
         super().end_headers()
 
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        """未認証LANの未知methodも501本文へ進めずaccess gateへ送る。"""
+        if code == HTTPStatus.NOT_IMPLEMENTED and self.session_id:
+            if not self._authorize_request():
+                return
+        super().send_error(code, message, explain)
+
     def do_GET(self) -> None:
-        if not self._authorize_request(allow_query_token=True):
+        path = self._path()
+        if self.session_id and path == "/__access/status":
+            self._handle_access_status()
+            return
+        if self.session_id and path.startswith("/__access/status/"):
+            self._handle_access_status()
+            return
+        if not self._authorize_request():
             return
         self.touch_activity()
-        path = self._path()
         if path == self.comments_route:
             try:
                 self._send_json(self.store.read(self._document_id()))
@@ -178,7 +244,7 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_HEAD(self) -> None:
-        if not self._authorize_request(allow_query_token=True):
+        if not self._authorize_request():
             return
         self.touch_activity()
         super().do_HEAD()
@@ -187,17 +253,24 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
         if not self._authorize_request():
             return
         self.touch_activity()
-        if self._path() == self.checklist_route:
+        path = self._path()
+        if path in {self.checklist_route, self.comments_route} or path.startswith(self.state_route_prefix):
+            if not self._require_json_same_origin():
+                return
+        if path == self.checklist_route:
             self._handle_checklist_put()
             return
-        if self._path().startswith(self.state_route_prefix):
-            self._handle_state_put(self._path())
+        if path.startswith(self.state_route_prefix):
+            self._handle_state_put(path)
             return
-        if self._path() != self.comments_route:
+        if path != self.comments_route:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         try:
             payload = json.loads(self.rfile.read(_content_length(self)).decode("utf-8"))
+        except RequestBodyTooLargeError:
+            self._send_json({"ok": False, "error": "request body is too large"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
         except (UnicodeDecodeError, json.JSONDecodeError, CommentStoreError) as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
@@ -211,14 +284,33 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
         self._send_json({"ok": True, "path": "annotations/comments.json"})
 
     def do_POST(self) -> None:
+        path = self._path()
+        if self.session_id and path == "/__access/request":
+            self._handle_access_request()
+            return
         if not self._authorize_request():
             return
         self.touch_activity()
-        if self._path() != self.events_route:
+        if path == self.image_review_route:
+            if not self._require_json_same_origin():
+                return
+            self._handle_image_review_post()
+            return
+        if path == self.ocr_route:
+            if not self._require_json_same_origin():
+                return
+            self._handle_ocr_post()
+            return
+        if path != self.events_route:
             self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        if not self._require_json_same_origin():
             return
         try:
             body = json.loads(self.rfile.read(_content_length(self)).decode("utf-8"))
+        except RequestBodyTooLargeError:
+            self._send_json({"ok": False, "error": "request body is too large"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
         except (json.JSONDecodeError, CommentStoreError) as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
@@ -235,6 +327,127 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
             return
         self.event_bus.publish(event_type, data)
         self._send_json({"ok": True, "event_type": event_type})
+
+    def _handle_image_review_post(self) -> None:
+        """画像コピー&レビュー要求を処理する。"""
+        try:
+            body = json.loads(self.rfile.read(_content_length(self)).decode("utf-8"))
+        except RequestBodyTooLargeError:
+            self._send_json({"ok": False, "error": "request body is too large"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
+        except (UnicodeDecodeError, json.JSONDecodeError, CommentStoreError) as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        if not isinstance(body, dict):
+            self._send_json({"ok": False, "error": "image review payload must be an object"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        image_id = body.get("image_id")
+        action = body.get("action", "create")
+        if not isinstance(image_id, str) or action not in {"create", "open"}:
+            self._send_json(
+                {"ok": False, "error": "image_id and a valid action are required"},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        try:
+            # 設定はコピー前に検証する。共有判定は実際の待受socketとLAN sessionを使い、
+            # Host/Origin等のクライアントが指定できるheaderには依存しない。
+            settings = load_preview_settings()
+            editor_app = settings.image_editor_app
+            shared_viewer = bool(self.session_id) or not ipaddress.ip_address(
+                self.server.server_address[0]
+            ).is_loopback
+            launch_warning = ""
+            if self.disable_image_editor_launch:
+                launch_warning = "画像編集ソフトの起動は明示的に無効化されています。レビューコピーは保持されています。"
+            elif shared_viewer and not settings.allow_shared_viewer_execution:
+                launch_warning = "共有閲覧からの画像編集ソフトの起動は設定で許可されていません。レビューコピーは保持されています。"
+            launch_editor = not launch_warning
+            if action == "open":
+                relative_path = body.get("copy_path")
+                if not isinstance(relative_path, str) or not relative_path:
+                    raise ImageReviewError("copy_path is required", error_code="image_review_invalid_path")
+                copy_path = resolve_image_review_copy(
+                    self.root,
+                    relative_path,
+                    expected_image_id=image_id,
+                )
+                result = open_image_review_copy(
+                    self.root,
+                    image_id=image_id,
+                    relative_path=relative_path,
+                    extension=copy_path.suffix.lstrip("."),
+                    editor_app=editor_app,
+                    launch_editor=launch_editor,
+                )
+            else:
+                result = create_image_review_from_registered_asset(
+                    self.root,
+                    image_id=image_id,
+                    editor_app=editor_app,
+                    launch_editor=launch_editor,
+                )
+        except (ImageReviewError, PreviewConfigurationError) as exc:
+            self._send_json(
+                {"ok": False, "error": str(exc), "error_code": exc.error_code},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        payload = {"ok": True, **result.to_payload()}
+        if launch_warning:
+            payload["warning"] = launch_warning
+        self._send_json(payload)
+
+    def _handle_ocr_post(self) -> None:
+        """画像OCR要求を処理する。"""
+        try:
+            body = json.loads(self.rfile.read(_content_length(self)).decode("utf-8"))
+        except RequestBodyTooLargeError:
+            self._send_json({"ok": False, "error": "request body is too large"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
+        except (UnicodeDecodeError, json.JSONDecodeError, CommentStoreError) as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        if not isinstance(body, dict):
+            self._send_json({"ok": False, "error": "OCR payload must be an object"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        image_id = body.get("image_id")
+        relative_path = body.get("relative_path")
+        if not isinstance(image_id, str) or not isinstance(relative_path, str) or not relative_path:
+            self._send_json(
+                {"ok": False, "error": "image_id and relative_path are required"},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        try:
+            copy_path = resolve_image_review_copy(
+                self.root,
+                relative_path,
+                expected_image_id=image_id,
+            )
+        except ImageReviewError as exc:
+            self._send_json(
+                {"ok": False, "error": str(exc), "error_code": exc.error_code},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        try:
+            settings = load_preview_settings()
+            api_key = _resolve_ocr_api_key(settings.secret_broker_profile)
+            if not api_key:
+                self._send_json(
+                    {"ok": False, "error": "Gemini API key is unavailable", "error_code": "ocr_api_key_unavailable"},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return
+            result = run_ocr(copy_path, api_key=api_key, model=settings.gemini_model)
+        except OcrError as exc:
+            self._send_json(
+                {"ok": False, "error": str(exc), "error_code": exc.error_code},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        self._send_json({"ok": True, **result.to_payload()})
 
     def do_OPTIONS(self) -> None:
         self._handle_unsupported_authenticated_method()
@@ -256,66 +469,229 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
             return
         self.send_error(HTTPStatus.NOT_IMPLEMENTED)
 
-    def _authorize_request(self, *, allow_query_token: bool = False) -> bool:
-        if self.auth_token is None:
-            return True
-
-        from scripts.html_review_workbench.preview_server import (
-            LAN_TOKEN_HEADER_NAME,
-            LAN_TOKEN_QUERY_NAME,
+    def _handle_access_request(self) -> None:
+        """ブラウザ生成proofを受け、hash化後に申請状態だけを返す。"""
+        if self.access_registry is None or self.session_id is None:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        if not self._require_json_same_origin():
+            return
+        client_address = getattr(self, "client_address", ())
+        source = str(client_address[0]) if client_address else "unknown"
+        if not type(self)._access_request_allowed(source):
+            self._send_json(
+                {"ok": False, "error": "access request rate limit exceeded"},
+                status=HTTPStatus.TOO_MANY_REQUESTS,
+            )
+            return
+        try:
+            length = _content_length(self, maximum=MAX_ACCESS_REQUEST_BODY_BYTES)
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("request payload is invalid")
+            device_credential = body.get("device_credential")
+            session_credential = body.get("session_credential")
+            if not isinstance(device_credential, str) or not isinstance(session_credential, str):
+                raise ValueError("request payload is invalid")
+            item, state = self.access_registry.create_request(
+                session_id=self.session_id,
+                device_credential=device_credential,
+                session_credential=session_credential,
+            )
+        except RequestBodyTooLargeError:
+            self._send_json(
+                {"ok": False, "error": "access request body is too large"},
+                status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+            return
+        except AccessRegistryCapacityError:
+            self._send_json(
+                {"ok": False, "error": "access request capacity is full"},
+                status=HTTPStatus.TOO_MANY_REQUESTS,
+            )
+            return
+        except (AccessRegistryError, ValueError, UnicodeDecodeError, json.JSONDecodeError, CommentStoreError):
+            # proof本文や入力値を例外・ログ・応答へ反映しない。
+            self._send_json({"ok": False, "error": "access request is invalid"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        self._send_json(
+            {"ok": True, "request_id": item.request_id, "status": state},
+            status=HTTPStatus.ACCEPTED,
         )
 
-        parsed = urlparse(self.path)
-        query_items = parse_qsl(parsed.query, keep_blank_values=True)
-        query_tokens = [value for key, value in query_items if key == LAN_TOKEN_QUERY_NAME]
-        if query_tokens:
-            if allow_query_token and len(query_tokens) == 1 and self._token_matches(query_tokens[0]):
-                clean_query = urlencode(
-                    [(key, value) for key, value in query_items if key != LAN_TOKEN_QUERY_NAME]
-                )
-                clean_path = urlunparse(("", "", parsed.path, parsed.params, clean_query, parsed.fragment))
-                self.send_response(HTTPStatus.SEE_OTHER)
-                self.send_header("Location", clean_path or "/")
-                self.send_header(
-                    "Set-Cookie",
-                    f"{LAN_TOKEN_QUERY_NAME}={self.auth_token}; Path=/; HttpOnly; SameSite=Strict",
-                )
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+    @classmethod
+    def _access_request_allowed(cls, source: str | None = None) -> bool:
+        """送信元IPごとの短時間メモリ制限。永続化・ログ出力はしない。"""
+        if source is None:
+            source = "unknown"
+        now = time.monotonic()
+        with cls._access_rate_lock:
+            for key, (started_at, _) in tuple(cls._access_rate_buckets.items()):
+                if now - started_at >= ACCESS_REQUEST_RATE_WINDOW_SECONDS:
+                    cls._access_rate_buckets.pop(key, None)
+            started, count = cls._access_rate_buckets.get(source, (now, 0))
+            if now - started >= ACCESS_REQUEST_RATE_WINDOW_SECONDS:
+                started, count = now, 0
+            if count >= ACCESS_REQUEST_RATE_LIMIT:
+                cls._access_rate_buckets[source] = (started, count)
                 return False
-            self.send_response(HTTPStatus.NOT_FOUND)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            cls._access_rate_buckets[source] = (started, count + 1)
+            return True
+
+    def _handle_access_status(self) -> None:
+        if self.access_registry is None:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        request_id = self._path().removeprefix("/__access/status/")
+        if request_id == "/__access/status":
+            self._send_json(
+                {"ok": False, "error": "access request id is invalid"},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        if REQUEST_ID_RE.fullmatch(request_id) is None:
+            self._send_json(
+                {"ok": False, "error": "access request id is invalid"},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        try:
+            status = self.access_registry.status_for_request(request_id)
+        except AccessRegistryError:
+            status = "unknown"
+        self._send_json({"ok": True, "request_id": request_id, "status": status})
+
+    def _send_access_gate(self, *, head_only: bool = False) -> None:
+        """未認証LANアクセスへ秘密情報を含まない最小HTMLを返す。"""
+        session_id = self.session_id or ""
+        settings = load_preview_settings()
+        device_ttl_seconds = settings.trusted_browser_ttl_days * 24 * 60 * 60
+        body = f"""<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'">
+<title>アクセス権なし</title><style>body{{font:16px sans-serif;margin:2rem}}button{{padding:.6rem 1rem}}</style>
+<main><h1>アクセス権なし</h1><p id="status">この端末はまだ承認されていません。</p>
+<button id="request" type="button">アクセスを申請</button></main>
+<script>
+(() => {{
+  const sid = {json.dumps(session_id)};
+  const accessName = 'rhw_access_' + sid;
+  const b64 = bytes => {{ let s=''; for (const b of bytes) s += String.fromCharCode(b); return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,''); }};
+  const randomProof = () => {{ const bytes = new Uint8Array(32); crypto.getRandomValues(bytes); return b64(bytes); }};
+  const read = name => document.cookie.split('; ').find(v => v.startsWith(name + '='))?.slice(name.length + 1) || '';
+  const write = (name, value, maxAge) => document.cookie = name + '=' + value + (maxAge ? '; Max-Age=' + maxAge : '') + '; Path=/; SameSite=Strict';
+  const status = document.getElementById('status');
+  const button = document.getElementById('request');
+  async function requestAccess(auto) {{
+    let device = read('rhw_device_v1');
+    if (!device && auto) return;
+    if (!device) {{ device = randomProof(); write('rhw_device_v1', device, {device_ttl_seconds}); }}
+    let session = read(accessName);
+    if (!session) {{ session = randomProof(); write(accessName, session, ''); }}
+    button.disabled = true; status.textContent = 'アクセス申請を送信しています。';
+    try {{
+      const response = await fetch('/__access/request', {{ method: 'POST', credentials: 'omit', headers: {{'Content-Type':'application/json'}}, body: JSON.stringify({{device_credential:device, session_credential:session}}) }});
+      const result = await response.json();
+      if (!result.ok) throw new Error('request failed');
+      if (result.status === 'approved') {{ location.reload(); return; }}
+      status.textContent = '申請を受け付けました。Humanの承認を待っています。';
+      const timer = setInterval(async () => {{
+        const current = await fetch('/__access/status/' + encodeURIComponent(result.request_id), {{cache:'no-store'}}).then(r => r.json());
+        if (current.status === 'approved') {{ clearInterval(timer); location.reload(); }}
+        if (['rejected','expired','revoked'].includes(current.status)) {{ clearInterval(timer); button.disabled = false; status.textContent = '申請は承認されませんでした。'; }}
+      }}, 3000);
+    }} catch (_) {{ button.disabled = false; status.textContent = '申請に失敗しました。もう一度お試しください。'; }}
+  }}
+  button.addEventListener('click', () => requestAccess(false));
+  if (read('rhw_device_v1')) requestAccess(true);
+}})();
+</script>""".encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def _authorize_request(self) -> bool:
+        # LAN sessionはブラウザが保持する端末cookieとsession cookieだけを
+        # 台帳で照合する。資格情報本文は応答・ログ・永続領域へ戻さない。
+        if self.session_id:
+            if self.access_registry is not None and self._authorize_access_cookies():
+                return True
+            self._send_access_gate(head_only=self.command == "HEAD")
+            return False
+        return True
+
+    def _authorize_access_cookies(self) -> bool:
+        if self.access_registry is None or self.session_id is None:
+            return False
+        device_credential = self._cookie_value(DEVICE_COOKIE_NAME)
+        session_credential = self._cookie_value(f"rhw_access_{self.session_id}")
+        if not device_credential or not session_credential:
+            return False
+        return self.access_registry.authorize(
+            session_id=self.session_id,
+            device_credential=device_credential,
+            session_credential=session_credential,
+        )
+
+    def _cookie_value(self, name: str) -> str:
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return ""
+        try:
+            cookie = SimpleCookie()
+            cookie.load(raw_cookie)
+            morsel = cookie.get(name)
+            return morsel.value if morsel is not None else ""
+        except CookieError:
+            return ""
+
+    def _require_json_same_origin(self) -> bool:
+        """状態変更JSONをsame-origin browser requestに限定する。
+
+        LAN sessionではOriginとFetch Metadataを必須にする。local/tailscaleの
+        agent CLI通知はOriginを送らない既存契約を維持するが、Originがある場合は
+        同じHostかつsame-originであることを検証する。
+        """
+        content_type = self.headers.get("Content-Type", "")
+        if content_type.split(";", 1)[0].strip().lower() != "application/json":
+            self._send_json(
+                {"ok": False, "error": "application/json content type is required"},
+                status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+            )
             return False
 
-        header_token = self.headers.get(LAN_TOKEN_HEADER_NAME, "")
-        if self._token_matches(header_token):
-            return True
-
-        cookie_token = ""
-        raw_cookie = self.headers.get("Cookie", "")
-        if raw_cookie:
-            try:
-                cookie = SimpleCookie()
-                cookie.load(raw_cookie)
-                morsel = cookie.get(LAN_TOKEN_QUERY_NAME)
-                if morsel is not None:
-                    cookie_token = morsel.value
-            except CookieError:
-                cookie_token = ""
-        if self._token_matches(cookie_token):
-            return True
-
-        self.send_response(HTTPStatus.NOT_FOUND)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-        return False
-
-    def _token_matches(self, candidate: str) -> bool:
-        return bool(candidate) and self.auth_token is not None and hmac.compare_digest(
-            candidate,
-            self.auth_token,
-        )
+        origin = self.headers.get("Origin")
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        if self.session_id and (not origin or fetch_site != "same-origin"):
+            self._send_json(
+                {"ok": False, "error": "same-origin browser request is required"},
+                status=HTTPStatus.FORBIDDEN,
+            )
+            return False
+        if fetch_site and fetch_site != "same-origin":
+            self._send_json(
+                {"ok": False, "error": "same-origin browser request is required"},
+                status=HTTPStatus.FORBIDDEN,
+            )
+            return False
+        if origin:
+            expected_host = self.headers.get("Host", "")
+            parsed = urlparse(origin)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+                or not expected_host
+                or parsed.netloc.casefold() != expected_host.casefold()
+            ):
+                self._send_json(
+                    {"ok": False, "error": "same-origin browser request is required"},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return False
+        return True
 
     def send_head(self):  # type: ignore[no-untyped-def]
         """root外を指すsymlinkの静的配信を拒否する。"""
@@ -336,7 +712,7 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
         return super().send_head()
 
     def log_message(self, format: str, *args: object) -> None:
-        """query tokenを含み得るアクセスログを通常出力へ残さない。"""
+        """request headerやURLを通常出力へ残さない。"""
         return
 
     def _handle_checklist_put(self) -> None:
@@ -347,6 +723,9 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
         """
         try:
             payload = json.loads(self.rfile.read(_content_length(self)).decode("utf-8"))
+        except RequestBodyTooLargeError:
+            self._send_json({"ok": False, "error": "request body is too large"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
         except json.JSONDecodeError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
@@ -378,6 +757,9 @@ class ReviewPreviewHandler(SimpleHTTPRequestHandler):
             return
         try:
             payload = json.loads(self.rfile.read(_content_length(self)).decode("utf-8"))
+        except RequestBodyTooLargeError:
+            self._send_json({"ok": False, "error": "request body is too large"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
         except json.JSONDecodeError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
@@ -442,7 +824,8 @@ def serve(
     owner_pid: int | None = None,
     idle_timeout: float = DEFAULT_PREVIEW_IDLE_TIMEOUT_SECONDS,
     owner_grace: float = 300.0,
-    auth_token_file: Path | None = None,
+    session_id: str | None = None,
+    disable_image_editor_launch: bool = False,
 ) -> None:
     from scripts.html_review_workbench.preview_server import PreviewConfigurationError, _validate_bind
 
@@ -457,12 +840,15 @@ def serve(
     root = root.resolve()
     if not root.is_dir():
         raise PreviewConfigurationError("preview root does not exist")
-    try:
-        auth_token = _read_auth_token(auth_token_file)
-    except RuntimeError:
-        _write_startup_signal({"ready": False, "error_code": "auth_failed"})
-        _remove_auth_token_file(auth_token_file)
-        raise
+    if session_id is not None and REQUEST_ID_RE.fullmatch(session_id) is None:
+        raise PreviewConfigurationError("preview session identifier is invalid")
+    access_registry = None
+    if session_id:
+        settings = load_preview_settings()
+        access_registry = AccessRegistry(
+            trusted_ttl_days=settings.trusted_browser_ttl_days,
+            access_request_ttl_minutes=settings.access_request_ttl_minutes,
+        )
     handler_class = type(
         f"SessionReviewPreviewHandler_{id(root)}_{time.monotonic_ns()}",
         (ReviewPreviewHandler,),
@@ -474,8 +860,10 @@ def serve(
         handler_class,
         root=root,
         event_bus=event_bus,
-        auth_token=auth_token,
+        session_id=session_id,
+        access_registry=access_registry,
         document_revision_tracker=document_revision_tracker,
+        disable_image_editor_launch=disable_image_editor_launch,
     )
     servers: list[ThreadingHTTPServer] = []
     try:
@@ -497,7 +885,6 @@ def serve(
             else "bind_failed"
         )
         _write_startup_signal({"ready": False, "error_code": error_code})
-        _remove_auth_token_file(auth_token_file)
         raise
     group = _PreviewServerGroup(servers)
     previous_signal_handlers: dict[int, object] = {}
@@ -532,7 +919,6 @@ def serve(
     finally:
         group.shutdown()
         group.server_close()
-        _remove_auth_token_file(auth_token_file)
         for signal_number, previous_handler in previous_signal_handlers.items():
             signal.signal(signal_number, previous_handler)
 
@@ -570,36 +956,17 @@ class _PreviewServerGroup:
             server.server_close()
 
 
-def _read_auth_token(path: Path | None) -> str | None:
-    if path is None:
-        return None
-    try:
-        if path.stat().st_mode & 0o777 != 0o600:
-            raise OSError("preview auth token file permissions are invalid")
-        token = path.read_text(encoding="ascii").strip()
-    except (OSError, UnicodeError) as exc:
-        raise RuntimeError("preview authentication could not be initialized") from exc
-    if not token:
-        raise RuntimeError("preview authentication could not be initialized")
-    return token
-
-
-def _remove_auth_token_file(path: Path | None) -> None:
-    if path is None:
-        return
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
-
-
 def _write_startup_signal(payload: dict[str, object]) -> None:
     """親プロセスへ秘密情報を含まない起動状態だけを通知する。"""
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
 
-def _content_length(handler: SimpleHTTPRequestHandler) -> int:
+def _content_length(
+    handler: SimpleHTTPRequestHandler,
+    *,
+    maximum: int = MAX_JSON_BODY_BYTES,
+) -> int:
     header = handler.headers.get("Content-Length")
     try:
         length = int(header or "0")
@@ -607,7 +974,21 @@ def _content_length(handler: SimpleHTTPRequestHandler) -> int:
         raise CommentStoreError("Content-Length must be an integer") from exc
     if length <= 0:
         raise CommentStoreError("request body is required")
+    if length > maximum:
+        raise RequestBodyTooLargeError()
     return length
+
+
+def _resolve_ocr_api_key(secret_broker_profile: str) -> str | None:
+    """Secret Broker が注入した一時ファイルから Gemini APIキーを読む。
+
+    Secret Broker プロファイルが未承認・設定不正の場合は fail-closed で None を返す。
+    """
+    from scripts.html_review_workbench.ocr import resolve_gemini_api_key
+
+    if not secret_broker_profile:
+        return None
+    return resolve_gemini_api_key(profile_id=secret_broker_profile)
 
 
 def _resolve_sse_cursor(raw_last_event_id: str | None, event_bus: EventBus) -> int:

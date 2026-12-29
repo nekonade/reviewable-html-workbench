@@ -108,6 +108,9 @@ def ingest_review(
     classifications: list[dict[str, Any]] = []
     replies_added = 0
     for thread in payload["comments"]:
+        if thread.get("draft") is True:
+            # 下書きは保存されるまでレビュー取り込みの対象外
+            continue
         classified = classify_thread(thread)
         classified["reply_added"] = False
         classified["status_after"] = thread["status"]
@@ -188,11 +191,18 @@ def classify_thread(thread: dict[str, Any]) -> dict[str, Any]:
     normalized = review_text.lower()
     classification = "needs_clarification"
     reason = "default_to_clarification"
-    replacement = extract_replacement(thread)
+    choice_response = _choice_response_summary(thread)
+    replacement = None if choice_response is not None else extract_replacement(thread)
 
-    if status == "resolved" or _has_agent_implementation_reply(thread):
+    if _has_agent_implementation_reply(thread):
         classification = "already_addressed"
-        reason = "thread_already_resolved_or_implemented"
+        reason = "thread_already_implemented"
+    elif choice_response is not None:
+        classification = "actionable"
+        reason = "choice_response"
+    elif status == "resolved":
+        classification = "already_addressed"
+        reason = "thread_already_resolved"
     elif status == "needs_user_reply" and _has_agent_clarification(thread):
         classification = "already_addressed"
         reason = "thread_already_waiting_for_user_reply"
@@ -216,6 +226,8 @@ def classify_thread(thread: dict[str, Any]) -> dict[str, Any]:
     }
     if replacement is not None:
         result["replacement"] = replacement
+    if choice_response is not None:
+        result["choice_response"] = choice_response
     return result
 
 
@@ -355,6 +367,41 @@ def extract_replacement(thread: dict[str, Any]) -> dict[str, str] | None:
         if old and new:
             return {"operation": "replace_text", "old": old, "new": new}
     return None
+
+
+def _choice_response_summary(thread: dict[str, Any]) -> dict[str, Any] | None:
+    """保存済みsnapshotから選択IDと当時のlabelを取り出す。"""
+    choice = thread.get("choice_response")
+    if not isinstance(choice, dict):
+        return None
+    options = choice.get("options")
+    selected_ids = choice.get("selected_option_ids")
+    if not isinstance(options, list) or not isinstance(selected_ids, list):
+        return None
+    labels = {
+        option.get("id"): option.get("label")
+        for option in options
+        if isinstance(option, dict)
+        and isinstance(option.get("id"), str)
+        and isinstance(option.get("label"), str)
+    }
+    selected_options = [
+        {"id": option_id, "label": labels[option_id]}
+        for option_id in selected_ids
+        if isinstance(option_id, str) and option_id in labels
+    ]
+    if not selected_options:
+        return None
+    summary: dict[str, Any] = {
+        "request_id": choice.get("request_id"),
+        "question": choice.get("question"),
+        "selection_mode": choice.get("selection_mode"),
+        "selected_options": selected_options,
+    }
+    note = thread.get("comment")
+    if isinstance(note, str) and note:
+        summary["note"] = note
+    return summary
 
 
 def resolve_bundle_json_path(root: Path, relative_path: str) -> Path:

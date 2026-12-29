@@ -36,3 +36,7 @@ test-results/
 docs/evidence/
 .codegraph/
 docs/goals/*/.goalbuddy-board/
+
+# 配備環境専用の参照設定と承認台帳
+/project-info.toml
+/docs/security/registries/

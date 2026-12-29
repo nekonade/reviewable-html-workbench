@@ -35,7 +35,7 @@ if [ -z "${python_bin}" ]; then
 fi
 
 /usr/bin/printf '%s\n' \
-  "${python_bin} -m unittest tests.test_preview_settings tests.test_plan_preview tests.test_lan_preview tests.test_schema_validation tests.test_project_layout" \
+  "${python_bin} -m unittest tests.test_preview_settings tests.test_plan_preview tests.test_lan_preview tests.test_access_registry tests.test_access_cli tests.test_schema_validation tests.test_project_layout" \
   "${python_bin} scripts/build_skill_docs.py --check" > "${commands_log}"
 
 pycache_dir="$(mktemp -d /private/tmp/rhw-lan-human-test.XXXXXX)"
@@ -43,6 +43,8 @@ PYTHONPYCACHEPREFIX="${pycache_dir}" "${python_bin}" -m unittest \
   tests.test_preview_settings \
   tests.test_plan_preview \
   tests.test_lan_preview \
+  tests.test_access_registry \
+  tests.test_access_cli \
   tests.test_schema_validation \
   tests.test_project_layout > "${stdout_log}" 2> "${stderr_log}"
 test_status=$?

@@ -5,6 +5,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace

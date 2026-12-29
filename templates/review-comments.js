@@ -40,8 +40,40 @@
       saveError: "コメントはこのブラウザ内にのみ保存されています。Exportして退避してください",
       importDocumentMismatch: "Importしたコメントの資料IDが、このレビュー画面と一致しません。",
       commentNumberLabel: function (number) { return "本文のコメント番号 " + number; },
+      commentSelectionBtn: "コメント",
+      commentPositionBtn: "この位置にコメント",
+      composerLabel: "レビューコメントを追加",
+      commentPlaceholder: "コメントを入力…",
+      choiceNotePlaceholder: "補足があれば入力（任意）",
+      cancelBtn: "キャンセル",
+      saveCommentBtn: "コメントを保存",
+      saveChoiceBtn: "回答を保存",
+      choiceModeBtn: "選択肢で回答",
+      normalModeBtn: "通常コメント",
+      choiceRequired: "少なくとも1つ選択してください。",
+      positionQuote: function (prefix, suffix) {
+        return "挿入位置" + (prefix ? "（直前: " + prefix + "）" : "") + (suffix ? "（直後: " + suffix + "）" : "");
+      },
+      positionMarkerLabel: function (number) { return "挿入位置のコメント番号 " + number; },
+      selectedChoiceLabel: "選択済み",
+      choiceSnapshotLabel: "選択肢回答",
+      invalidImport: "Importしたコメントの形式または選択肢回答が不正です。",
       reloadBtn: "リロード",
       closeBtn: "閉じる",
+      copyReviewBtn: "コピー&レビュー",
+      imageReviewLabel: "画像レビュー",
+      imageOpenBtn: "画像を開く",
+      ocrBtn: "OCR",
+      saveImageReviewBtn: "保存",
+      imageReviewPlaceholder: "画像へのコメントを入力…",
+      imageReviewSaved: "画像レビューを保存しました",
+      imageReviewDraft: "下書き",
+      ocrRunning: "OCR実行中…",
+      ocrDone: "OCR結果を反映しました",
+      ocrError: "OCRに失敗しました",
+      ocrOverwriteConfirm: "既存の本文をOCR結果で上書きしますか？",
+      imageReviewCopyError: "画像のコピーに失敗しました",
+      imageReviewOpenError: "画像を開けませんでした",
     },
     en: {
       cardState: { open: "Open", reply: "Has reply", resolved: "Resolved" },
@@ -81,8 +113,40 @@
       saveError: "Comments are saved only in this browser. Export them for safekeeping.",
       importDocumentMismatch: "The imported comments belong to a different document.",
       commentNumberLabel: function (number) { return "Document comment number " + number; },
+      commentSelectionBtn: "Comment",
+      commentPositionBtn: "Comment at this position",
+      composerLabel: "Add a review comment",
+      commentPlaceholder: "Write a comment…",
+      choiceNotePlaceholder: "Optional note",
+      cancelBtn: "Cancel",
+      saveCommentBtn: "Save comment",
+      saveChoiceBtn: "Save response",
+      choiceModeBtn: "Answer choices",
+      normalModeBtn: "Regular comment",
+      choiceRequired: "Select at least one option.",
+      positionQuote: function (prefix, suffix) {
+        return "Insertion position" + (prefix ? " (before: " + prefix + ")" : "") + (suffix ? " (after: " + suffix + ")" : "");
+      },
+      positionMarkerLabel: function (number) { return "Insertion-position comment number " + number; },
+      selectedChoiceLabel: "Selected",
+      choiceSnapshotLabel: "Choice response",
+      invalidImport: "The imported comments or choice responses are invalid.",
       reloadBtn: "Reload",
       closeBtn: "Close",
+      copyReviewBtn: "Copy & Review",
+      imageReviewLabel: "Image review",
+      imageOpenBtn: "Open image",
+      ocrBtn: "OCR",
+      saveImageReviewBtn: "Save",
+      imageReviewPlaceholder: "Write a comment on the image…",
+      imageReviewSaved: "Image review saved",
+      imageReviewDraft: "Draft",
+      ocrRunning: "Running OCR…",
+      ocrDone: "OCR result applied",
+      ocrError: "OCR failed",
+      ocrOverwriteConfirm: "Overwrite the existing body with the OCR result?",
+      imageReviewCopyError: "Failed to copy the image",
+      imageReviewOpenError: "Failed to open the image",
     },
   });
 
@@ -103,8 +167,10 @@
     COMMENT_STATUS.needsUserReply,
     COMMENT_STATUS.resolved,
   ];
+  const REVIEW_CONTRACT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
   const documentId = document.querySelector("[data-document-id]")?.dataset.documentId || "document";
+  const reviewRequestsByBlock = loadReviewRequests();
   const storageKey = STORAGE_PREFIX + documentId;
   const pendingSyncKey = PENDING_SYNC_PREFIX + documentId;
   const state = {
@@ -116,6 +182,9 @@
     activeCommentId: null,
     filter: "all",
     positionFrame: 0,
+    composerMode: "comment",
+    returnFocusElement: null,
+    imageContextTarget: null,
   };
 
   initI18nLabels();
@@ -136,14 +205,18 @@
   document.addEventListener("pointerup", scheduleSelectionCapture);
   document.addEventListener("scroll", hideFloatingUi, true);
   document.addEventListener("click", handleDocumentClick);
+  document.addEventListener("keydown", handleReviewKeyboard);
+  document.addEventListener("contextmenu", handleImageContextMenu);
   window.addEventListener("resize", schedulePositionCards);
   window.addEventListener("load", schedulePositionCards);
   document.fonts?.ready?.then(schedulePositionCards);
   ui.toolbar.addEventListener("mousedown", preserveDocumentSelection);
   ui.commentButton.addEventListener("mousedown", preserveDocumentSelection);
   ui.commentButton.addEventListener("click", openComposerForSelection);
-  ui.cancelButton.addEventListener("click", closeComposer);
+  ui.cancelButton.addEventListener("click", () => closeComposer({ restoreFocus: true }));
   ui.saveButton.addEventListener("click", addCommentFromComposer);
+  ui.choiceModeButton.addEventListener("click", () => setComposerMode("choice"));
+  ui.commentModeButton.addEventListener("click", () => setComposerMode("comment"));
   ui.commentBody.addEventListener("keydown", async (event) => {
     if (isSubmitShortcut(event)) {
       event.preventDefault();
@@ -152,6 +225,9 @@
   });
   ui.exportButton.addEventListener("click", exportComments);
   ui.importInput.addEventListener("change", importComments);
+
+  const imageContextMenu = createImageContextMenu();
+  document.body.appendChild(imageContextMenu.root);
 
   loadComments().then(function () {
     schedulePositionCards();
@@ -163,13 +239,24 @@
     root.className = "review-comments-root";
     root.innerHTML = [
       '<div class="review-comments-toolbar" data-comments-toolbar hidden>',
-      '  <button type="button" data-comment-button>Comment</button>',
+      '  <button type="button" data-comment-button>' + t.commentSelectionBtn + '</button>',
       "</div>",
-      '<section class="review-comments-composer" data-comments-composer hidden>',
-      '  <textarea data-comment-body rows="3" placeholder="Add a comment"></textarea>',
+      '<section class="review-comments-composer" data-comments-composer role="dialog" aria-label="' + t.composerLabel + '" hidden>',
+      '  <div class="review-comments-mode-switch" data-comment-mode-switch hidden>',
+      '    <button type="button" data-use-choice-mode>' + t.choiceModeBtn + '</button>',
+      '    <button type="button" data-use-comment-mode>' + t.normalModeBtn + '</button>',
+      "  </div>",
+      '  <div class="review-choice-panel" data-choice-panel hidden>',
+      '    <fieldset data-choice-fieldset>',
+      '      <legend data-choice-question></legend>',
+      '      <div class="review-choice-options" data-choice-options></div>',
+      "    </fieldset>",
+      '    <p class="review-choice-error" data-choice-error role="alert" hidden>' + t.choiceRequired + '</p>',
+      "  </div>",
+      '  <textarea data-comment-body rows="3" placeholder="' + t.commentPlaceholder + '" aria-label="' + t.commentPlaceholder + '"></textarea>',
       '  <div class="review-comments-composer-actions">',
-      '    <button type="button" data-cancel-comment>Cancel</button>',
-      '    <button type="button" data-save-comment>Comment</button>',
+      '    <button type="button" data-cancel-comment>' + t.cancelBtn + '</button>',
+      '    <button type="button" data-save-comment>' + t.saveCommentBtn + '</button>',
       "  </div>",
       "</section>",
       '<div class="review-comments-utility">',
@@ -187,6 +274,14 @@
       commentBody: root.querySelector("[data-comment-body]"),
       cancelButton: root.querySelector("[data-cancel-comment]"),
       saveButton: root.querySelector("[data-save-comment]"),
+      modeSwitch: root.querySelector("[data-comment-mode-switch]"),
+      choiceModeButton: root.querySelector("[data-use-choice-mode]"),
+      commentModeButton: root.querySelector("[data-use-comment-mode]"),
+      choicePanel: root.querySelector("[data-choice-panel]"),
+      choiceFieldset: root.querySelector("[data-choice-fieldset]"),
+      choiceQuestion: root.querySelector("[data-choice-question]"),
+      choiceOptions: root.querySelector("[data-choice-options]"),
+      choiceError: root.querySelector("[data-choice-error]"),
       exportButton: root.querySelector("[data-export-comments]"),
       importInput: root.querySelector("[data-import-comments]"),
       status: root.querySelector("[data-comments-status]"),
@@ -325,39 +420,76 @@
       setSelected(null);
       return;
     }
-    const blockText = block.textContent || "";
-    const offset = blockText.indexOf(text);
     const anchor = selectionAnchorInBlock(block, range);
+    const blockText = blockAnchorText(block);
+    const offset = anchor?.start ?? blockText.indexOf(text);
+    const prefix = offset >= 0 ? blockText.slice(Math.max(0, offset - 48), offset) : "";
+    const suffix = offset >= 0 ? blockText.slice(offset + text.length, offset + text.length + 48) : "";
     setSelected(
       {
+        kind: "range",
         blockId: block.dataset.reviewBlock,
         selectedText: text,
-        prefix: offset >= 0 ? blockText.slice(Math.max(0, offset - 48), offset) : "",
-        suffix: offset >= 0 ? blockText.slice(offset + text.length, offset + text.length + 48) : "",
+        prefix,
+        suffix,
         anchor,
+        reviewRequest: findReviewRequest(block.dataset.reviewBlock, text, prefix, suffix),
+        sourceElement: block,
       },
       getRangeRect(range),
     );
   }
 
   function openComposerForSelection(event) {
-    event.preventDefault();
-    event.stopPropagation();
+    event?.preventDefault();
+    event?.stopPropagation();
     if (!state.selected || !state.selectionRect) {
       return;
     }
     ui.toolbar.hidden = true;
     showComposerAt(state.selectionRect);
     ui.commentBody.value = "";
-    ui.commentBody.focus();
+    state.returnFocusElement = state.selected.sourceElement instanceof HTMLElement
+      ? state.selected.sourceElement
+      : document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+    configureComposerForSelection();
+    if (state.composerMode === "choice") {
+      ui.choiceOptions.querySelector("input")?.focus();
+    } else {
+      ui.commentBody.focus();
+    }
   }
 
   async function addCommentFromComposer() {
     if (!state.selected) {
       return;
     }
-    const comment = ui.commentBody.value;
-    if (!comment || !comment.trim()) {
+    const comment = ui.commentBody.value.trim();
+    let choiceResponse = null;
+    if (state.composerMode === "choice" && state.selected.reviewRequest) {
+      const selectedIds = Array.from(ui.choiceOptions.querySelectorAll("input:checked")).map((input) => input.value);
+      if (!selectedIds.length) {
+        ui.choiceFieldset.setAttribute("aria-invalid", "true");
+        ui.choiceError.hidden = false;
+        ui.choiceOptions.querySelector("input")?.focus();
+        return;
+      }
+      const request = state.selected.reviewRequest;
+      choiceResponse = {
+        request_id: request.id,
+        question: request.question,
+        selection_mode: request.selection_mode,
+        options: request.options.map((option) => ({
+          id: option.id,
+          label: option.label,
+          ...(typeof option.description === "string" ? { description: option.description } : {}),
+        })),
+        selected_option_ids: selectedIds,
+      };
+    } else if (!comment) {
+      ui.commentBody.focus();
       return;
     }
     const thread = {
@@ -368,17 +500,79 @@
       prefix: state.selected.prefix,
       suffix: state.selected.suffix,
       anchor: state.selected.anchor,
-      comment: comment.trim(),
+      comment,
       status: COMMENT_STATUS.needsAgentReview,
       created_at: new Date().toISOString(),
       replies: [],
     };
+    if (choiceResponse) {
+      thread.choice_response = choiceResponse;
+    }
     state.comments.comments.push(thread);
     await saveComments();
     renderComments();
     activate(thread.id, true);
     closeComposer();
     window.getSelection()?.removeAllRanges();
+  }
+
+  function configureComposerForSelection() {
+    const request = state.selected?.reviewRequest;
+    ui.choiceOptions.innerHTML = "";
+    ui.choiceError.hidden = true;
+    ui.choiceFieldset.removeAttribute("aria-invalid");
+    if (!request) {
+      ui.modeSwitch.hidden = true;
+      setComposerMode("comment");
+      return;
+    }
+    ui.modeSwitch.hidden = false;
+    ui.choiceQuestion.textContent = request.question;
+    const inputType = request.selection_mode === "multiple" ? "checkbox" : "radio";
+    request.options.forEach((option, index) => {
+      const label = document.createElement("label");
+      label.className = "review-choice-option";
+      const input = document.createElement("input");
+      input.type = inputType;
+      input.name = `review-choice-${cssIdentifier(request.id)}`;
+      input.value = option.id;
+      input.addEventListener("change", () => {
+        ui.choiceFieldset.removeAttribute("aria-invalid");
+        ui.choiceError.hidden = true;
+      });
+      const copy = document.createElement("span");
+      copy.className = "review-choice-copy";
+      const title = document.createElement("strong");
+      title.textContent = option.label;
+      copy.appendChild(title);
+      if (typeof option.description === "string" && option.description) {
+        const description = document.createElement("small");
+        description.textContent = option.description;
+        copy.appendChild(description);
+      }
+      label.append(input, copy);
+      ui.choiceOptions.appendChild(label);
+      if (index === 0) {
+        input.dataset.firstChoice = "";
+      }
+    });
+    setComposerMode("choice");
+  }
+
+  function setComposerMode(mode) {
+    const hasChoice = Boolean(state.selected?.reviewRequest);
+    state.composerMode = mode === "choice" && hasChoice ? "choice" : "comment";
+    const isChoice = state.composerMode === "choice";
+    ui.choicePanel.hidden = !isChoice;
+    ui.choiceModeButton.setAttribute("aria-pressed", isChoice ? "true" : "false");
+    ui.commentModeButton.setAttribute("aria-pressed", isChoice ? "false" : "true");
+    ui.commentBody.placeholder = isChoice ? t.choiceNotePlaceholder : t.commentPlaceholder;
+    ui.commentBody.setAttribute("aria-label", ui.commentBody.placeholder);
+    ui.saveButton.textContent = isChoice ? t.saveChoiceBtn : t.saveCommentBtn;
+    if (!isChoice) {
+      ui.choiceFieldset.removeAttribute("aria-invalid");
+      ui.choiceError.hidden = true;
+    }
   }
 
   function renderComments() {
@@ -410,7 +604,12 @@
   }
 
   function clearReviewHighlights() {
-    for (const highlight of document.querySelectorAll(".cx[data-comment]:not([data-comment-badge])")) {
+    for (const marker of document.querySelectorAll(".review-position-marker[data-comment]")) {
+      const parent = marker.parentNode;
+      marker.remove();
+      parent?.normalize();
+    }
+    for (const highlight of document.querySelectorAll(".cx[data-comment]:not([data-comment-badge]):not(.review-position-marker)")) {
       const parent = highlight.parentNode;
       if (!parent) {
         continue;
@@ -462,6 +661,9 @@
   }
 
   function highlightThreadSelection(block, thread, number) {
+    if (isPositionThread(thread)) {
+      return insertPositionMarker(block, thread, number);
+    }
     // Re-resolve offsets against the block's CURRENT text so a highlight stays
     // on the words it was attached to even after the body was edited (or after
     // an earlier comment in the same block shifted the text). Falls back to a
@@ -569,6 +771,93 @@
       }
     }
     return findBestOccurrence(fullText, selected, thread.prefix, thread.suffix);
+  }
+
+  function isPositionThread(thread) {
+    return Boolean(
+      thread?.anchor
+      && thread.anchor.kind === "position"
+      && thread.anchor.unit === "utf16-code-unit"
+      && Number.isInteger(thread.anchor.offset)
+    );
+  }
+
+  function isImageThread(thread) {
+    return Boolean(thread?.anchor && thread.anchor.kind === "image");
+  }
+
+  function resolvePositionOffset(block, thread) {
+    if (!isPositionThread(thread)) {
+      return null;
+    }
+    const fullText = blockAnchorText(block);
+    const storedOffset = thread.anchor.offset;
+    const prefix = typeof thread.prefix === "string" ? thread.prefix : "";
+    const suffix = typeof thread.suffix === "string" ? thread.suffix : "";
+    if (
+      storedOffset >= 0
+      && storedOffset <= fullText.length
+      && fullText.slice(0, storedOffset).endsWith(prefix)
+      && fullText.slice(storedOffset).startsWith(suffix)
+    ) {
+      return storedOffset;
+    }
+
+    const exactCandidates = [];
+    for (let offset = 0; offset <= fullText.length; offset += 1) {
+      if (fullText.slice(0, offset).endsWith(prefix) && fullText.slice(offset).startsWith(suffix)) {
+        exactCandidates.push(offset);
+      }
+    }
+    if (exactCandidates.length) {
+      return exactCandidates.length === 1 ? exactCandidates[0] : null;
+    }
+    return null;
+  }
+
+  function insertPositionMarker(block, thread, number) {
+    const offset = resolvePositionOffset(block, thread);
+    if (!Number.isInteger(offset)) {
+      return false;
+    }
+    const marker = createPositionMarker(thread, number);
+    const nodes = textNodesIn(block);
+    let position = 0;
+    for (const node of nodes) {
+      const length = (node.nodeValue || "").length;
+      const nodeEnd = position + length;
+      if (offset <= nodeEnd) {
+        const range = document.createRange();
+        range.setStart(node, Math.max(0, offset - position));
+        range.collapse(true);
+        range.insertNode(marker);
+        return true;
+      }
+      position = nodeEnd;
+    }
+    if (offset === position) {
+      block.appendChild(marker);
+      return true;
+    }
+    return false;
+  }
+
+  function createPositionMarker(thread, number) {
+    const marker = document.createElement("button");
+    marker.type = "button";
+    marker.className = "cx review-position-marker";
+    marker.dataset.comment = thread.id || "";
+    marker.dataset.positionMarker = "";
+    marker.dataset.state = threadCardState(thread);
+    marker.setAttribute("aria-label", t.positionMarkerLabel(number));
+    marker.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      activate(thread.id, true);
+    });
+    marker.addEventListener("focus", () => activate(thread.id, false));
+    appendHighlightNumber(marker, number);
+    return marker;
   }
 
   // Locate `selected` inside `fullText`. When it occurs more than once, pick the
@@ -680,6 +969,14 @@
     const cardState = threadCardState(thread);
     const cardNumberLabel = t.commentNumberLabel(number);
     const replies = renderReplies(thread);
+    const choiceResponse = renderChoiceResponse(thread);
+    const imageReview = renderImageReview(thread);
+    const mainComment = thread.comment
+      ? [
+          `<div class="cmt-body review-comment-main-body" data-thread-comment-display tabindex="0">${escapeHtml(thread.comment)}</div>`,
+          `<textarea data-thread-comment-editor rows="3" hidden>${escapeHtml(thread.comment)}</textarea>`,
+        ].join("")
+      : "";
     const resolvedBanner = cardState === "resolved"
       ? '<div class="cmt-resolved-by">' + t.resolvedBanner + '</div>'
       : "";
@@ -700,9 +997,10 @@
       '  <div class="cmt-author"><span class="av">You</span> <span>Reviewer</span></div>',
       `  <span class="cmt-state">${escapeHtml(t.cardState[cardState])}</span>`,
       "</div>",
-      `<blockquote class="cmt-quote">${escapeHtml(thread.selected_text || thread.block_id || `Comment ${number}`)}</blockquote>`,
-      `<div class="cmt-body review-comment-main-body" data-thread-comment-display tabindex="0">${escapeHtml(thread.comment || "")}</div>`,
-      `<textarea data-thread-comment-editor rows="3" hidden>${escapeHtml(thread.comment || "")}</textarea>`,
+      `<blockquote class="cmt-quote">${escapeHtml(threadQuote(thread, number))}</blockquote>`,
+      choiceResponse,
+      imageReview,
+      mainComment,
       replies,
       resolvedBanner,
       replyInput,
@@ -710,6 +1008,78 @@
       `  ${statusAction}`,
       '  <button type="button" class="btn ghost" data-thread-delete>' + t.deleteBtn + '</button>',
       "</div>",
+    ].join("");
+  }
+
+  function threadQuote(thread, number) {
+    if (isImageThread(thread)) {
+      return t.imageReviewLabel + " · " + (thread.image_review?.relative_path || thread.block_id || `Comment ${number}`);
+    }
+    if (!isPositionThread(thread)) {
+      return thread.selected_text || thread.block_id || `Comment ${number}`;
+    }
+    const prefix = typeof thread.prefix === "string" ? thread.prefix.slice(-24) : "";
+    const suffix = typeof thread.suffix === "string" ? thread.suffix.slice(0, 24) : "";
+    return t.positionQuote(prefix, suffix);
+  }
+
+  function renderChoiceResponse(thread) {
+    const choice = thread.choice_response;
+    if (!choice || !Array.isArray(choice.options) || !Array.isArray(choice.selected_option_ids)) {
+      return "";
+    }
+    const selected = new Set(choice.selected_option_ids);
+    const options = choice.options.map((option) => {
+      const isSelected = selected.has(option.id);
+      const description = option.description
+        ? `<small>${escapeHtml(option.description)}</small>`
+        : "";
+      return [
+        `<li data-selected="${isSelected ? "true" : "false"}">`,
+        `  <span class="choice-snapshot-mark" aria-hidden="true">${isSelected ? "✓" : "○"}</span>`,
+        `  <span><strong>${escapeHtml(option.label)}</strong> <code>${escapeHtml(option.id)}</code>${description}</span>`,
+        `  ${isSelected ? `<span class="visually-hidden">${escapeHtml(t.selectedChoiceLabel)}</span>` : ""}`,
+        "</li>",
+      ].join("");
+    }).join("");
+    return [
+      `<section class="choice-snapshot" aria-label="${escapeHtml(t.choiceSnapshotLabel)}">`,
+      `  <p class="choice-snapshot-question">${escapeHtml(choice.question)}</p>`,
+      `  <ul data-selection-mode="${escapeHtml(choice.selection_mode)}">${options}</ul>`,
+      "</section>",
+    ].join("");
+  }
+
+  function renderImageReview(thread) {
+    const review = thread.image_review;
+    if (!review || !review.relative_path) {
+      return "";
+    }
+    const isDraft = thread.draft === true;
+    const draftBadge = isDraft
+      ? `<span class="image-review-draft-badge">${escapeHtml(t.imageReviewDraft)}</span>`
+      : "";
+    const editor = isDraft
+      ? [
+          `<textarea data-image-review-editor rows="3" placeholder="${escapeHtml(t.imageReviewPlaceholder)}" aria-label="${escapeHtml(t.imageReviewPlaceholder)}">${escapeHtml(thread.comment || "")}</textarea>`,
+          '<div class="image-review-actions">',
+          `  <button type="button" class="btn ghost" data-image-open>${escapeHtml(t.imageOpenBtn)}</button>`,
+          `  <button type="button" class="btn ghost" data-image-ocr>${escapeHtml(t.ocrBtn)}</button>`,
+          `  <button type="button" class="btn primary" data-image-save>${escapeHtml(t.saveImageReviewBtn)}</button>`,
+          "</div>",
+        ].join("")
+      : "";
+    return [
+      `<section class="image-review" aria-label="${escapeHtml(t.imageReviewLabel)}">`,
+      `  <div class="image-review-thumb">`,
+      `    <img src="${escapeHtml(review.relative_path)}" alt="${escapeHtml(t.imageReviewLabel)}" loading="lazy">`,
+      "  </div>",
+      `  <div class="image-review-meta">`,
+      `    <code>${escapeHtml(review.relative_path)}</code>`,
+      draftBadge,
+      "  </div>",
+      editor,
+      "</section>",
     ].join("");
   }
 
@@ -761,6 +1131,118 @@
       await saveComments();
       renderComments();
     });
+    card.querySelector("[data-image-open]")?.addEventListener("click", async () => {
+      await openImageReview(thread);
+    });
+    card.querySelector("[data-image-ocr]")?.addEventListener("click", async () => {
+      await runOcrForImage(thread, card);
+    });
+    card.querySelector("[data-image-save]")?.addEventListener("click", async () => {
+      await saveImageReview(thread, card);
+    });
+  }
+
+  async function openImageReview(thread) {
+    const review = thread.image_review;
+    if (!review || !review.relative_path) {
+      return;
+    }
+    try {
+      const response = await fetch("/annotations/image-reviews", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "open",
+          image_id: review.image_id,
+          copy_path: review.relative_path,
+        }),
+      });
+      const body = await response.json();
+      if (!response.ok || body?.ok !== true) {
+        showErrorBanner(t.imageReviewOpenError, body?.error || "");
+        return;
+      }
+      if (body.launched === false && body.warning) {
+        showErrorBanner(t.imageReviewOpenError, body.warning);
+      }
+    } catch (_error) {
+      showErrorBanner(t.imageReviewOpenError, "");
+    }
+  }
+
+  async function runOcrForImage(thread, card) {
+    const review = thread.image_review;
+    if (!review || !review.relative_path) {
+      return;
+    }
+    const ocrButton = card.querySelector("[data-image-ocr]");
+    if (ocrButton) {
+      ocrButton.disabled = true;
+      ocrButton.textContent = t.ocrRunning;
+    }
+
+    let text = "";
+    try {
+      const response = await fetch("/annotations/ocr", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image_id: review.image_id, relative_path: review.relative_path }),
+      });
+      const body = await response.json();
+      if (!response.ok || body?.ok !== true || typeof body.text !== "string") {
+        showErrorBanner(t.ocrError, body?.error || "");
+        return;
+      }
+      text = body.text;
+      if (!text) {
+        showErrorBanner(t.ocrError, "");
+        return;
+      }
+    } catch (_error) {
+      showErrorBanner(t.ocrError, "");
+      return;
+    } finally {
+      if (ocrButton) {
+        ocrButton.disabled = false;
+        ocrButton.textContent = t.ocrBtn;
+      }
+    }
+
+    // API成功後の本文反映や通知の例外を「OCR失敗」と誤表示しない。
+    try {
+      const editor = card.querySelector("[data-image-review-editor]");
+      if (editor && editor.value.trim() && !window.confirm(t.ocrOverwriteConfirm)) {
+        return;
+      }
+      if (editor) {
+        editor.value = text;
+      } else {
+        thread.comment = text;
+        await saveComments();
+        renderComments();
+      }
+      toast(t.ocrDone);
+    } catch (_error) {
+      // 本文は既に反映済みのため、API失敗のバナーは表示しない。
+    }
+  }
+
+  async function saveImageReview(thread, card) {
+    const editor = card.querySelector("[data-image-review-editor]");
+    if (!editor) {
+      return;
+    }
+    const body = editor.value.trim();
+    if (!body) {
+      editor.focus();
+      return;
+    }
+    thread.comment = body;
+    thread.draft = false;
+    await saveComments();
+    renderComments();
+    activate(thread.id, false);
+    toast(t.imageReviewSaved);
   }
 
   async function updateThreadStatus(thread, status) {
@@ -1212,6 +1694,9 @@
   }
 
   function setPublished(on) {
+    if (on) {
+      closeImageContextMenu();
+    }
     document.body.classList.toggle("is-published", on);
     const button = document.getElementById("publishToggle");
     if (button) {
@@ -1353,6 +1838,9 @@
   }
 
   function handleDocumentClick(event) {
+    if (!imageContextMenu.root.contains(event.target)) {
+      closeImageContextMenu();
+    }
     if (ui.root.contains(event.target) || ui.commentRail?.contains(event.target)) {
       return;
     }
@@ -1362,8 +1850,173 @@
     if (captureImageBlockClick(event)) {
       return;
     }
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed && selection.toString().trim()) {
+      return;
+    }
+    if (capturePositionClick(event)) {
+      return;
+    }
     clearActiveComment();
     closeComposer();
+  }
+
+  function handleReviewKeyboard(event) {
+    if (event.key === "Escape") {
+      if (!imageContextMenu.root.hidden) {
+        event.preventDefault();
+        closeImageContextMenu();
+        return;
+      }
+      if (!ui.composer.hidden) {
+        event.preventDefault();
+        closeComposer({ restoreFocus: true });
+        return;
+      }
+    }
+    if (event.key !== "Enter" || !event.altKey || document.body.classList.contains("is-published")) {
+      return;
+    }
+    const selection = window.getSelection();
+    let range = null;
+    let block = null;
+    if (selection && selection.rangeCount && selection.isCollapsed) {
+      range = selection.getRangeAt(0).cloneRange();
+      block = reviewBlockForRange(range);
+    }
+    if (!block) {
+      block = event.target.closest?.("[data-review-block]") || null;
+      if (block) {
+        range = document.createRange();
+        range.selectNodeContents(block);
+        range.collapse(true);
+      }
+    }
+    if (!block || !range) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = caretRect(range, block.getBoundingClientRect());
+    setPositionSelection(block, range, rect);
+    openComposerForSelection();
+  }
+
+  function capturePositionClick(event) {
+    if (document.body.classList.contains("is-published") || event.defaultPrevented) {
+      return false;
+    }
+    if (event.target.closest?.("a, button, input, textarea, select, label, [contenteditable], svg, pre, .code, .generated-image")) {
+      return false;
+    }
+    const block = event.target.closest?.("[data-review-block]");
+    if (!block) {
+      return false;
+    }
+    const range = paragraphBoundaryRange(block, event.clientX, event.clientY) || caretRangeAtPoint(event.clientX, event.clientY);
+    if (!range || !block.contains(range.startContainer)) {
+      return false;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    clearDocumentSelectionForNonTextTarget();
+    setPositionSelection(block, range, {
+      left: event.clientX,
+      right: event.clientX,
+      top: event.clientY,
+      bottom: event.clientY,
+      width: 0,
+      height: 0,
+    });
+    return true;
+  }
+
+  // 段落間の余白は上半分を前段落末尾、下半分を次段落先頭として扱う。
+  function paragraphBoundaryRange(block, clientX, clientY) {
+    const content = block.querySelector(":scope > .block-content");
+    if (!content) {
+      return null;
+    }
+    const children = Array.from(content.children).filter((child) => !child.matches("script, style"));
+    for (let index = 0; index < children.length - 1; index += 1) {
+      const before = children[index];
+      const after = children[index + 1];
+      const beforeRect = before.getBoundingClientRect();
+      const afterRect = after.getBoundingClientRect();
+      if (clientY < beforeRect.bottom || clientY > afterRect.top || afterRect.top <= beforeRect.bottom) {
+        continue;
+      }
+      const range = document.createRange();
+      const midpoint = beforeRect.bottom + (afterRect.top - beforeRect.bottom) / 2;
+      range.selectNodeContents(clientY <= midpoint ? before : after);
+      range.collapse(clientY > midpoint);
+      return range;
+    }
+    return null;
+  }
+
+  function caretRangeAtPoint(clientX, clientY) {
+    if (typeof document.caretPositionFromPoint === "function") {
+      const position = document.caretPositionFromPoint(clientX, clientY);
+      if (position) {
+        const range = document.createRange();
+        range.setStart(position.offsetNode, position.offset);
+        range.collapse(true);
+        return range;
+      }
+    }
+    if (typeof document.caretRangeFromPoint === "function") {
+      return document.caretRangeFromPoint(clientX, clientY);
+    }
+    return null;
+  }
+
+  function setPositionSelection(block, range, rect) {
+    const fullText = blockAnchorText(block);
+    const offset = domPointOffsetInBlock(block, range.startContainer, range.startOffset);
+    if (!Number.isInteger(offset) || offset < 0 || offset > fullText.length) {
+      return;
+    }
+    setSelected(
+      {
+        kind: "position",
+        blockId: block.dataset.reviewBlock,
+        selectedText: "",
+        prefix: fullText.slice(Math.max(0, offset - 48), offset),
+        suffix: fullText.slice(offset, offset + 48),
+        anchor: { kind: "position", offset, unit: "utf16-code-unit" },
+        reviewRequest: null,
+        sourceElement: block,
+      },
+      rect,
+    );
+  }
+
+  function domPointOffsetInBlock(block, container, offset) {
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(block);
+      range.setEnd(container, offset);
+      const fragment = range.cloneContents();
+      return textNodesIn(fragment).reduce((total, node) => total + (node.nodeValue || "").length, 0);
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  function caretRect(range, fallback) {
+    const rect = getRangeRect(range);
+    if (rect && (rect.width || rect.height)) {
+      return rect;
+    }
+    return {
+      left: fallback.left,
+      right: fallback.left,
+      top: fallback.top,
+      bottom: fallback.top,
+      width: 0,
+      height: 0,
+    };
   }
 
   function clearActiveComment() {
@@ -1390,24 +2043,151 @@
     const caption = block.querySelector("figcaption")?.textContent?.trim();
     setSelected(
       {
+        kind: "range",
         blockId: block.dataset.reviewBlock,
         selectedText: image.getAttribute("alt") || title || caption || "Image",
         prefix: "",
         suffix: caption || "",
         anchor: null,
+        reviewRequest: null,
+        sourceElement: block,
       },
       image.getBoundingClientRect(),
     );
     return true;
   }
 
+  function createImageContextMenu() {
+    const root = document.createElement("div");
+    root.className = "review-image-context-menu";
+    root.hidden = true;
+    root.innerHTML = [
+      '<button type="button" data-copy-review>' + t.copyReviewBtn + '</button>',
+    ].join("");
+    const copyButton = root.querySelector("[data-copy-review]");
+    copyButton.addEventListener("click", async () => {
+      const target = state.imageContextTarget;
+      closeImageContextMenu();
+      if (!target) {
+        return;
+      }
+      await copyAndReviewImage(target);
+    });
+    return { root, copyButton };
+  }
+
+  function closeImageContextMenu() {
+    imageContextMenu.root.hidden = true;
+    state.imageContextTarget = null;
+  }
+
+  function handleImageContextMenu(event) {
+    if (document.body.classList.contains("is-published")) {
+      closeImageContextMenu();
+      return;
+    }
+    const image = event.target.closest?.(".generated-image img");
+    if (!image) {
+      closeImageContextMenu();
+      return;
+    }
+    const block = image.closest("[data-review-block]");
+    if (!block) {
+      closeImageContextMenu();
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const src = image.getAttribute("src") || "";
+    if (!src || src.startsWith("data:")) {
+      closeImageContextMenu();
+      return;
+    }
+    state.imageContextTarget = {
+      blockId: block.dataset.reviewBlock,
+      src,
+      image,
+      block,
+    };
+    positionContextMenu(imageContextMenu.root, event.clientX, event.clientY);
+  }
+
+  function positionContextMenu(menu, clientX, clientY) {
+    menu.hidden = false;
+    menu.style.visibility = "hidden";
+    const width = menu.offsetWidth || 180;
+    const height = menu.offsetHeight || 40;
+    const left = Math.min(window.innerWidth - width - 8, Math.max(8, clientX));
+    const top = Math.min(window.innerHeight - height - 8, Math.max(8, clientY));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    menu.style.visibility = "";
+  }
+
+  async function copyAndReviewImage(target) {
+    try {
+      const response = await fetch("/annotations/image-reviews", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          image_id: cssIdentifier(target.blockId),
+        }),
+      });
+      const body = await response.json();
+      if (
+        !response.ok
+        || body?.ok !== true
+        || typeof body.copy_path !== "string"
+        || !body.copy_path
+      ) {
+        showErrorBanner(t.imageReviewCopyError, body?.error || "");
+        return;
+      }
+      if (body.launched === false && body.warning) {
+        showErrorBanner(t.imageReviewOpenError, body.warning);
+      }
+      const thread = {
+        id: "cmt_" + Date.now().toString(36),
+        document_id: documentId,
+        block_id: target.blockId,
+        selected_text: "",
+        prefix: "",
+        suffix: "",
+        anchor: { kind: "image", image_id: cssIdentifier(target.blockId) },
+        image_review: {
+          image_id: cssIdentifier(target.blockId),
+          relative_path: body.copy_path,
+          extension: body.extension,
+        },
+        comment: "",
+        status: COMMENT_STATUS.needsAgentReview,
+        draft: true,
+        created_at: new Date().toISOString(),
+        replies: [],
+      };
+      state.comments.comments.push(thread);
+      await saveComments();
+      renderComments();
+      activate(thread.id, true);
+    } catch (_error) {
+      showErrorBanner(t.imageReviewCopyError, "");
+    }
+  }
+
   function preserveDocumentSelection(event) {
     event.preventDefault();
   }
 
-  function closeComposer() {
+  function closeComposer(options = {}) {
     ui.composer.hidden = true;
     ui.commentBody.value = "";
+    ui.choiceOptions.innerHTML = "";
+    ui.choiceError.hidden = true;
+    ui.choiceFieldset.removeAttribute("aria-invalid");
+    if (options.restoreFocus && state.returnFocusElement instanceof HTMLElement) {
+      state.returnFocusElement.focus({ preventScroll: true });
+    }
+    state.returnFocusElement = null;
   }
 
   function clearDocumentSelectionForNonTextTarget() {
@@ -1446,6 +2226,10 @@
       const rawImported = JSON.parse(String(reader.result));
       if (!rawCommentsMatchDocument(rawImported)) {
         showImportError();
+        return;
+      }
+      if (!isValidCommentsPayload(rawImported)) {
+        showImportError(true);
         return;
       }
       const imported = normalizeComments(rawImported);
@@ -1520,6 +2304,187 @@
     };
   }
 
+  function loadReviewRequests() {
+    const element = document.getElementById("reviewRequestsData");
+    if (!element) {
+      return {};
+    }
+    try {
+      const payload = JSON.parse(element.textContent || "{}");
+      return payload && typeof payload.blocks === "object" && !Array.isArray(payload.blocks)
+        ? payload.blocks
+        : {};
+    } catch (_error) {
+      return {};
+    }
+  }
+
+  function findReviewRequest(blockId, selectedText, prefix, suffix) {
+    const requests = Array.isArray(reviewRequestsByBlock[blockId]) ? reviewRequestsByBlock[blockId] : [];
+    const matches = requests.filter((request) => {
+      const target = request?.target;
+      if (!target || target.text !== selectedText) {
+        return false;
+      }
+      const expectedPrefix = typeof target.prefix === "string" ? target.prefix : "";
+      const expectedSuffix = typeof target.suffix === "string" ? target.suffix : "";
+      return prefix.endsWith(expectedPrefix) && suffix.startsWith(expectedSuffix);
+    });
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  function isValidCommentsPayload(payload) {
+    if (
+      !payload
+      || payload.schema_version !== "1.0"
+      || typeof payload.document_id !== "string"
+      || !payload.document_id
+      || !Array.isArray(payload.comments)
+      || !hasOnlyKeys(payload, ["schema_version", "document_id", "comments"])
+    ) {
+      return false;
+    }
+    return payload.comments.every((thread) => {
+      const allowedThreadKeys = [
+        "id", "document_id", "block_id", "selected_text", "prefix", "suffix", "anchor",
+        "comment", "choice_response", "image_review", "draft", "status", "created_at", "replies",
+      ];
+      if (
+        !thread
+        || typeof thread !== "object"
+        || !hasOnlyKeys(thread, allowedThreadKeys)
+        || !isNonEmptyString(thread.id)
+        || thread.document_id !== payload.document_id
+        || !isNonEmptyString(thread.block_id)
+        || typeof thread.selected_text !== "string"
+        || typeof thread.comment !== "string"
+        || ![COMMENT_STATUS.needsAgentReview, COMMENT_STATUS.needsUserReply, COMMENT_STATUS.resolved].includes(thread.status)
+        || !isNonEmptyString(thread.created_at)
+        || !Array.isArray(thread.replies)
+        || (thread.prefix !== undefined && typeof thread.prefix !== "string")
+        || (thread.suffix !== undefined && typeof thread.suffix !== "string")
+        || (thread.draft !== undefined && typeof thread.draft !== "boolean")
+        || !thread.replies.every(isValidReply)
+      ) {
+        return false;
+      }
+      const anchor = thread.anchor;
+      const isPosition = anchor && anchor.kind === "position";
+      const isImage = anchor && anchor.kind === "image";
+      if (isImage) {
+        if (thread.selected_text !== "" || thread.choice_response) {
+          return false;
+        }
+        if (!hasOnlyKeys(anchor, ["kind", "image_id"]) || !isValidContractId(anchor.image_id)) {
+          return false;
+        }
+        const review = thread.image_review;
+        if (
+          !review
+          || typeof review !== "object"
+          || !hasOnlyKeys(review, ["image_id", "relative_path", "extension"])
+          || review.image_id !== anchor.image_id
+          || !isNonEmptyString(review.relative_path)
+          || !isNonEmptyString(review.extension)
+        ) {
+          return false;
+        }
+        if (thread.draft !== true && !thread.comment.trim()) {
+          return false;
+        }
+      } else if (isPosition) {
+        if (thread.selected_text !== "" || thread.choice_response) {
+          return false;
+        }
+        if (typeof thread.prefix !== "string" || typeof thread.suffix !== "string") {
+          return false;
+        }
+        if (!Number.isInteger(anchor.offset) || anchor.offset < 0 || anchor.unit !== "utf16-code-unit") {
+          return false;
+        }
+        if (!hasOnlyKeys(anchor, ["kind", "offset", "unit"])) {
+          return false;
+        }
+      } else if (anchor !== undefined && anchor !== null) {
+        if (
+          !anchor
+          || typeof anchor !== "object"
+          || !hasOnlyKeys(anchor, ["start", "end"])
+          || !Number.isInteger(anchor.start)
+          || !Number.isInteger(anchor.end)
+          || anchor.start < 0
+          || anchor.end <= anchor.start
+        ) {
+          return false;
+        }
+      }
+      if (!isPosition && !thread.selected_text) {
+        return false;
+      }
+      const choice = thread.choice_response;
+      if (!choice) {
+        return Boolean(thread.comment.trim());
+      }
+      if (
+        !choice
+        || typeof choice !== "object"
+        || !hasOnlyKeys(choice, ["request_id", "question", "selection_mode", "options", "selected_option_ids"])
+        || !isValidContractId(choice.request_id)
+        || !isNonEmptyString(choice.question)
+        || !Array.isArray(choice.options)
+        || !choice.options.length
+        || !Array.isArray(choice.selected_option_ids)
+        || !choice.options.every((option) => (
+          option
+          && typeof option === "object"
+          && hasOnlyKeys(option, ["id", "label", "description"])
+          && isValidContractId(option.id)
+          && isNonEmptyString(option.label)
+          && (option.description === undefined || typeof option.description === "string")
+        ))
+        || !choice.selected_option_ids.every(isNonEmptyString)
+      ) {
+        return false;
+      }
+      const optionIds = choice.options.map((option) => option?.id);
+      const uniqueOptionIds = new Set(optionIds);
+      const selectedIds = choice.selected_option_ids;
+      if (uniqueOptionIds.size !== optionIds.length || new Set(selectedIds).size !== selectedIds.length) {
+        return false;
+      }
+      if (!selectedIds.length || selectedIds.some((id) => !uniqueOptionIds.has(id))) {
+        return false;
+      }
+      return choice.selection_mode === "single" ? selectedIds.length === 1 : choice.selection_mode === "multiple";
+    });
+  }
+
+  function isValidReply(reply) {
+    return Boolean(
+      reply
+      && typeof reply === "object"
+      && hasOnlyKeys(reply, ["id", "author", "role", "kind", "body", "created_at"])
+      && isNonEmptyString(reply.id)
+      && isNonEmptyString(reply.author)
+      && ["user", "agent", "system"].includes(reply.role)
+      && ["note", "answer", "clarification_request", "implementation_note", "status_change"].includes(reply.kind)
+      && isNonEmptyString(reply.body)
+      && isNonEmptyString(reply.created_at)
+    );
+  }
+
+  function isNonEmptyString(value) {
+    return typeof value === "string" && value.length > 0;
+  }
+
+  function isValidContractId(value) {
+    return isNonEmptyString(value) && REVIEW_CONTRACT_ID.test(value);
+  }
+
+  function hasOnlyKeys(value, allowedKeys) {
+    return Object.keys(value).every((key) => allowedKeys.includes(key));
+  }
+
   function normalizeThreadStatus(status) {
     return STATUS_VALUES.includes(status) ? status : COMMENT_STATUS.needsAgentReview;
   }
@@ -1532,6 +2497,11 @@
       ui.toolbar.hidden = true;
       return;
     }
+    ui.commentButton.textContent = selection.kind === "position" ? t.commentPositionBtn : t.commentSelectionBtn;
+    ui.commentButton.setAttribute(
+      "aria-label",
+      selection.kind === "position" ? t.commentPositionBtn : t.commentSelectionBtn,
+    );
     positionPopover(ui.toolbar, rect, "above");
     ui.toolbar.hidden = false;
   }
@@ -1633,7 +2603,7 @@
         if (!node.nodeValue) {
           return NodeFilter.FILTER_REJECT;
         }
-        if (node.parentElement?.closest(".cx[data-comment], .cx-num")) {
+        if (node.parentElement?.closest(".cx[data-comment], .cx-num, script, style, [data-review-runtime]")) {
           return NodeFilter.FILTER_REJECT;
         }
         return NodeFilter.FILTER_ACCEPT;
@@ -1828,6 +2798,14 @@
         }
         changed = true;
       }
+      if (old.comment !== newThread.comment || old.draft !== newThread.draft) {
+        old.comment = newThread.comment;
+        old.draft = newThread.draft;
+        if (changedExistingThreads.indexOf(old) === -1) {
+          changedExistingThreads.push(old);
+        }
+        changed = true;
+      }
     });
 
     if (!changed) {
@@ -1874,8 +2852,24 @@
     showErrorBanner(t.saveError, errorMessage);
   }
 
-  function showImportError() {
-    showErrorBanner(t.importDocumentMismatch, "");
+  function showImportError(invalidPayload = false) {
+    showErrorBanner(invalidPayload ? t.invalidImport : t.importDocumentMismatch, "");
+  }
+
+  function toast(message) {
+    var existing = document.getElementById("reviewToast");
+    if (existing) {
+      existing.remove();
+    }
+    var notice = document.createElement("div");
+    notice.id = "reviewToast";
+    notice.className = "pub-toast show";
+    notice.setAttribute("role", "status");
+    notice.textContent = message;
+    document.body.appendChild(notice);
+    window.setTimeout(function () {
+      notice.remove();
+    }, 2400);
   }
 
   function showErrorBanner(message, errorMessage) {
